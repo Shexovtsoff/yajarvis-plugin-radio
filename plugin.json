@@ -62,38 +62,7 @@
           "hint": "Альтернативные названия через запятую."
         }
       ],
-      "default": [
-        {
-          "name": "Groove Salad",
-          "url": "https://ice1.somafm.com/groovesalad-128-mp3",
-          "genre": "спокойная электроника, даунтемпо, фон для работы",
-          "aliases": "грув, грув салад"
-        },
-        {
-          "name": "Drone Zone",
-          "url": "https://ice1.somafm.com/dronezone-128-mp3",
-          "genre": "глубокий эмбиент, космическая музыка для сна",
-          "aliases": "дрон, дрон зон"
-        },
-        {
-          "name": "Lush",
-          "url": "https://ice1.somafm.com/lush-128-mp3",
-          "genre": "мягкая электроника с вокалом, чиллаут",
-          "aliases": "лаш"
-        },
-        {
-          "name": "Secret Agent",
-          "url": "https://ice1.somafm.com/secretagent-128-mp3",
-          "genre": "лаунж, шпионский джаз, даунтемпо",
-          "aliases": "секретный агент"
-        },
-        {
-          "name": "DEF CON Radio",
-          "url": "https://ice1.somafm.com/defcon-128-mp3",
-          "genre": "электроника, синтвейв, фокус",
-          "aliases": "дефкон"
-        }
-      ]
+      "default": []
     },
     {
       "key": "default_station",
