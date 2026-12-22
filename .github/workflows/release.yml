@@ -1,0 +1,39 @@
+name: Release Rust plugin
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-musl,armv7-unknown-linux-musleabihf
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.15.2
+      - run: cargo install cargo-zigbuild --locked
+      - name: Build arm64 & armv7 packages
+        run: |
+          BIN="$(jq -r .main plugin.json)"
+          pack() {
+            target="$1"; arch="$2"
+            cargo zigbuild --release --target "$target"
+            rm -rf "dist/$arch" "jarvis-plugin-$arch.zip"
+            mkdir -p "dist/$arch"
+            cp "target/$target/release/$BIN" "dist/$arch/$BIN"
+            jq --arg a "$arch" '.arch = $a' plugin.json > "dist/$arch/plugin.json"
+            jq -e --arg a "$arch" '.kind == "rust" and .api == 2 and .arch == $a' "dist/$arch/plugin.json" >/dev/null
+            (cd "dist/$arch" && zip -r "../../jarvis-plugin-$arch.zip" .)
+          }
+          pack aarch64-unknown-linux-musl arm64
+          pack armv7-unknown-linux-musleabihf armv7
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" jarvis-plugin-arm64.zip jarvis-plugin-armv7.zip \
+            --title "${GITHUB_REF_NAME}" --generate-notes

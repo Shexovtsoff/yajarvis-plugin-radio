@@ -1,0 +1,123 @@
+{
+  "id": "radio-rust",
+  "name": "Радио",
+  "version": "0.1.0",
+  "description": "Интернет-радио с поддержкой MP3, AAC, Ogg, FLAC, WAV, HLS (.m3u8), названий треков в потоке (ICY) и быстрых голосовых команд",
+  "author": "Shexovtsoff",
+  "homepage": "https://github.com/Shexovtsoff/yajarvis-plugin-radio",
+  "kind": "rust",
+  "main": "plugin",
+  "arch": "arm64",
+  "api": 2,
+  "category": "media",
+  "icon": "radio",
+  "min_core": "0.11.2",
+  "reboot_on_update": false,
+  "provides": ["music", "tools", "commands"],
+  "permissions": ["music.pcm", "tools", "commands"],
+  "settings": [
+    {
+      "key": "stations",
+      "label": "Радиостанции",
+      "type": "table",
+      "reorder": true,
+      "max_items": 100,
+      "add_label": "Добавить станцию",
+      "hint": "Нажмите «Добавить станцию» (+), чтобы добавить новую станцию. Поддерживаются прямые потоки MP3, AAC, Ogg, FLAC, WAV и HLS (.m3u8 AAC).",
+      "columns": [
+        { "key": "name", "label": "Название" },
+        { "key": "url", "label": "Поток" }
+      ],
+      "fields": [
+        {
+          "key": "name",
+          "label": "Название станции",
+          "type": "text",
+          "required": true,
+          "hint": "Имя станции в плеере и при озвучке."
+        },
+        {
+          "key": "url",
+          "label": "URL потока",
+          "type": "text",
+          "required": true,
+          "hint": "Прямая ссылка http:// или https:// (MP3, AAC, Ogg, FLAC, WAV или HLS .m3u8)."
+        },
+        {
+          "key": "icon",
+          "label": "Иконка / обложка (URL, необязательно)",
+          "type": "text",
+          "hint": "Прямая ссылка http:// или https:// на картинку. Хранится только URL, на колонке не скачивается."
+        },
+        {
+          "key": "genre",
+          "label": "Жанр / описание (необязательно)",
+          "type": "text",
+          "hint": "Помогает ИИ-ассистенту подобрать станцию по настроению."
+        },
+        {
+          "key": "aliases",
+          "label": "Синонимы (необязательно)",
+          "type": "text",
+          "hint": "Альтернативные названия через запятую."
+        }
+      ],
+      "default": [
+        {
+          "name": "Groove Salad",
+          "url": "https://ice1.somafm.com/groovesalad-128-mp3",
+          "genre": "спокойная электроника, даунтемпо, фон для работы",
+          "aliases": "грув, грув салад"
+        },
+        {
+          "name": "Drone Zone",
+          "url": "https://ice1.somafm.com/dronezone-128-mp3",
+          "genre": "глубокий эмбиент, космическая музыка для сна",
+          "aliases": "дрон, дрон зон"
+        },
+        {
+          "name": "Lush",
+          "url": "https://ice1.somafm.com/lush-128-mp3",
+          "genre": "мягкая электроника с вокалом, чиллаут",
+          "aliases": "лаш"
+        },
+        {
+          "name": "Secret Agent",
+          "url": "https://ice1.somafm.com/secretagent-128-mp3",
+          "genre": "лаунж, шпионский джаз, даунтемпо",
+          "aliases": "секретный агент"
+        },
+        {
+          "name": "DEF CON Radio",
+          "url": "https://ice1.somafm.com/defcon-128-mp3",
+          "genre": "электроника, синтвейв, фокус",
+          "aliases": "дефкон"
+        }
+      ]
+    },
+    {
+      "key": "default_station",
+      "label": "Станция по умолчанию",
+      "type": "text",
+      "default": "",
+      "hint": "Запускается по фразе «включи радио» без названия или при автозапуске пустого плеера."
+    },
+    {
+      "key": "volume",
+      "label": "Громкость радио",
+      "type": "range",
+      "min": 0,
+      "max": 100,
+      "step": 5,
+      "unit": "%",
+      "default": 100,
+      "hint": "Дополнительный множитель к общей «Громкости музыки» (0–100%). Позволяет сделать радио тише YouTube."
+    }
+  ],
+  "actions": [
+    {
+      "id": "check-stations",
+      "label": "Проверить список станций"
+    }
+  ]
+}
