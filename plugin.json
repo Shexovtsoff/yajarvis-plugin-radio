@@ -1,7 +1,7 @@
 {
   "id": "radio-rust",
   "name": "Радио",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Интернет-радио с поддержкой MP3, AAC, Ogg, FLAC, WAV, HLS (.m3u8), названий треков в потоке (ICY) и быстрых голосовых команд",
   "author": "Shexovtsoff",
   "homepage": "https://github.com/Shexovtsoff/yajarvis-plugin-radio",
@@ -105,7 +105,7 @@
     {
       "key": "volume",
       "label": "Громкость радио",
-      "type": "range",
+      "type": "number",
       "min": 0,
       "max": 100,
       "step": 5,
