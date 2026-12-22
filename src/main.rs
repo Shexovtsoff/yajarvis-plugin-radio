@@ -392,6 +392,7 @@ impl RadioPlugin {
             .unwrap_or("")
             .trim()
             .to_string();
+        let radio_vol = parse_radio_volume(settings);
         Self {
             host,
             state: Arc::new(Mutex::new(State {
@@ -402,8 +403,8 @@ impl RadioPlugin {
                 ..State::default()
             })),
             core_gain: Arc::new(AtomicU32::new(1.0f32.to_bits())),
-            radio_volume: Arc::new(AtomicU32::new(1.0f32.to_bits())),
-            gain: Arc::new(AtomicU32::new(1.0f32.to_bits())),
+            radio_volume: Arc::new(AtomicU32::new(radio_vol.to_bits())),
+            gain: Arc::new(AtomicU32::new(radio_vol.to_bits())),
             data_dir,
             generation_seq: AtomicU64::new(1),
         }
