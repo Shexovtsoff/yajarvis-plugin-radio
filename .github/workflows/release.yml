@@ -16,6 +16,8 @@ jobs:
         with:
           version: 0.15.2
       - run: cargo install cargo-zigbuild --locked
+      - name: Run unit tests
+        run: cargo test
       - name: Build arm64 & armv7 packages
         run: |
           BIN="$(jq -r .main plugin.json)"

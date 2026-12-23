@@ -1,7 +1,7 @@
 //! Lightweight HLS (.m3u8) live-audio fetcher for AAC/MP3 segments.
 //! Supports master playlists (preferring AAC-LC `mp4a.40.2`), `#EXT-X-DATERANGE`
 //! track titles (`X-ARTIST` / `X-TITLE`), raw ADTS `.aac` segments (stripping
-//! leading ID3v2 tags as used by hostingradio.ru), and MPEG-TS (`.ts`) segments
+//! leading ID3v2 tags as used by some Icecast/HLS CDNs), and MPEG-TS (`.ts`) segments
 //! carrying ADTS AAC (`0x0F`) or MPEG audio/MP3 (`0x03`/`0x04`).
 use std::{
     collections::VecDeque,
@@ -617,32 +617,32 @@ mod tests {
 32/playlist.m3u8?hlssid=abc
 ";
         assert_eq!(
-            pick_variant_playlist(master, "https://hls-01-gpm.hostingradio.ru/energyfm495/playlist.m3u8"),
-            Some("https://hls-01-gpm.hostingradio.ru/energyfm495/128/playlist.m3u8?hlssid=abc".to_string())
+            pick_variant_playlist(master, "https://cdn.example.com/station/playlist.m3u8"),
+            Some("https://cdn.example.com/station/128/playlist.m3u8?hlssid=abc".to_string())
         );
     }
 
     #[test]
-    fn parses_hostingradio_media_playlist_and_daterange() {
+    fn parses_media_playlist_and_daterange() {
         let body = "\
 #EXTM3U
 #EXT-X-VERSION:3
 #EXT-X-TARGETDURATION:6
-#EXT-X-DATERANGE:ID=\"1\",CLASS=\"ru.hostingradio.meta\",X-ARTIST=\"The SCRIPT & WILL.I.AM\",X-TITLE=\"Hall Of Fame\"
+#EXT-X-DATERANGE:ID=\"1\",CLASS=\"com.example.meta\",X-ARTIST=\"Artist One & Artist Two\",X-TITLE=\"Example Track\"
 #EXTINF:5.99,
 l0_a.aac
 #EXTINF:5.99,
 l0_b.aac
 ";
-        let pl = parse_media_playlist(body, "https://hls-01-gpm.hostingradio.ru/energyfm495/128/playlist.m3u8");
+        let pl = parse_media_playlist(body, "https://cdn.example.com/station/128/playlist.m3u8");
         assert_eq!(pl.target_duration, 6);
         assert!(!pl.encrypted);
-        assert_eq!(pl.title.as_deref(), Some("The SCRIPT & WILL.I.AM — Hall Of Fame"));
+        assert_eq!(pl.title.as_deref(), Some("Artist One & Artist Two — Example Track"));
         assert_eq!(
             pl.segments,
             vec![
-                "https://hls-01-gpm.hostingradio.ru/energyfm495/128/l0_a.aac",
-                "https://hls-01-gpm.hostingradio.ru/energyfm495/128/l0_b.aac",
+                "https://cdn.example.com/station/128/l0_a.aac",
+                "https://cdn.example.com/station/128/l0_b.aac",
             ]
         );
     }
@@ -753,8 +753,105 @@ l0_b.aac
     #[test]
     fn finds_variant_codec_hint() {
         let master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=100400,CODECS=\"mp4a.40.2\"\nplaylist.m3u8\n";
-        let (u, ext) = pick_variant_with_ext(master, "https://hls-01-dfm.hostingradio.ru/dfm/96/playlist.m3u8").unwrap();
-        assert_eq!(u, "https://hls-01-dfm.hostingradio.ru/dfm/96/playlist.m3u8");
+        let (u, ext) = pick_variant_with_ext(master, "https://cdn.example.com/live/96/playlist.m3u8").unwrap();
+        assert_eq!(u, "https://cdn.example.com/live/96/playlist.m3u8");
         assert_eq!(ext, Some("aac"));
+    }
+
+    #[tokio::test]
+    async fn local_mock_hls_requires_referer_header_and_serves_ts() {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let ts_seg = make_audio_ts_segment(0x0F, &[0xFF, 0xF1, 0x50, 0x80, 0x21, 0xC1, 0xAA, 0xBB]);
+
+        let server = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let Ok((mut sock, _)) = listener.accept() else { break };
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                if !req.contains("referer: https://example.com/") {
+                    let _ = sock.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    continue;
+                }
+                match path {
+                    "/master.m3u8" => {
+                        let body = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=96000,CODECS=\"mp4a.40.2\"\n/media.m3u8\n";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes());
+                    }
+                    "/media.m3u8" => {
+                        let body = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6,\n/seg0.ts\n";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes());
+                    }
+                    "/seg0.ts" => {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            ts_seg.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes());
+                        let _ = sock.write_all(&ts_seg);
+                    }
+                    _ => {
+                        let _ = sock.write_all(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    }
+                }
+            }
+        });
+
+        // Without Referer -> server returns 404.
+        let no_ref = reqwest::Client::new();
+        assert!(open_hls(&no_ref, &format!("{base}/master.m3u8")).await.is_err());
+
+        // With Referer -> master -> media -> TS segment succeeds.
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            reqwest::header::REFERER,
+            reqwest::header::HeaderValue::from_static("https://example.com/"),
+        );
+        let with_ref = reqwest::Client::builder().default_headers(headers).build().unwrap();
+        let session = open_hls(&with_ref, &format!("{base}/master.m3u8")).await.unwrap();
+        assert_eq!(session.first_ext, "aac");
+        assert!(session.media_url.ends_with("/media.m3u8"));
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let loop_cancel = cancel.clone();
+        let loop_task = tokio::spawn(run_hls_loop(
+            with_ref,
+            session,
+            tx,
+            loop_cancel,
+            Arc::new(|_| {}),
+        ));
+        let extracted = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        cancel.store(true, Ordering::Relaxed);
+        loop_task.abort();
+        assert_eq!(extracted, &[0xFF, 0xF1, 0x50, 0x80, 0x21, 0xC1, 0xAA, 0xBB]);
+        let _ = server.join();
     }
 }

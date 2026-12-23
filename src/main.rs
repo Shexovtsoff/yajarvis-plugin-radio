@@ -32,6 +32,7 @@ struct Station {
     name_norm: String,
     url: String,
     icon: String,
+    referer: String,
     genre: String,
     genre_norm: String,
     aliases: Vec<String>,
@@ -191,6 +192,11 @@ fn parse_stations(settings: &Map<String, Value>) -> Vec<Station> {
             .and_then(Value::as_str)
             .and_then(|s| valid_icon_url(s).ok())
             .unwrap_or_default();
+        let referer = obj
+            .get("referer")
+            .and_then(Value::as_str)
+            .and_then(|s| valid_icon_url(s).ok())
+            .unwrap_or_default();
         let genre = obj
             .get("genre")
             .and_then(Value::as_str)
@@ -210,6 +216,7 @@ fn parse_stations(settings: &Map<String, Value>) -> Vec<Station> {
             name,
             url,
             icon,
+            referer,
             genre_norm: norm(&genre),
             genre,
             aliases: parse_aliases(obj.get("aliases")),
@@ -565,12 +572,14 @@ impl RadioPlugin {
         let state_for_end = self.state.clone();
         let gain = self.gain.clone();
         let url = station.url.clone();
+        let referer = station.referer.clone();
         let name = station.name.clone();
         let helper = player::mini1_helper(&self.data_dir);
 
         let task = tokio::spawn(async move {
             let result = player::play_stream(
                 url,
+                referer,
                 host,
                 helper,
                 cancel.clone(),
@@ -1030,6 +1039,11 @@ impl Plugin for RadioPlugin {
                         {
                             bad.push(format!("{} (иконка): {e}", s.name));
                         }
+                        if !s.referer.is_empty()
+                            && let Err(e) = valid_icon_url(&s.referer)
+                        {
+                            bad.push(format!("{} (referer): {e}", s.name));
+                        }
                     }
                     let msg = if bad.is_empty() {
                         format!(
@@ -1266,21 +1280,23 @@ mod tests {
     fn sample_stations() -> Vec<Station> {
         vec![
             Station {
-                id: "st-lush".into(),
-                name: "Lush".into(),
-                name_norm: norm("Lush"),
-                url: "https://ice1.somafm.com/lush-128-mp3".into(),
+                id: "st-alpha".into(),
+                name: "Alpha".into(),
+                name_norm: norm("Alpha"),
+                url: "https://stream.example.com/alpha-128-mp3".into(),
                 icon: String::new(),
+                referer: String::new(),
                 genre: String::new(),
                 genre_norm: String::new(),
                 aliases: Vec::new(),
             },
             Station {
-                id: "st-agent".into(),
-                name: "Secret Agent".into(),
-                name_norm: norm("Secret Agent"),
-                url: "https://ice1.somafm.com/secretagent-128-mp3".into(),
-                icon: "https://example.com/agent.png".into(),
+                id: "st-beta".into(),
+                name: "Beta Station".into(),
+                name_norm: norm("Beta Station"),
+                url: "https://stream.example.com/beta-128-mp3".into(),
+                icon: "https://example.com/beta.png".into(),
+                referer: String::new(),
                 genre: String::new(),
                 genre_norm: String::new(),
                 aliases: Vec::new(),
@@ -1292,12 +1308,12 @@ mod tests {
     fn resume_prefers_current_station_over_default() {
         let stations = sample_stations();
         assert_eq!(
-            pick_resume_station(&stations, Some("st-agent"), "Lush").map(|s| s.name),
-            Some("Secret Agent".into())
+            pick_resume_station(&stations, Some("st-beta"), "Alpha").map(|s| s.name),
+            Some("Beta Station".into())
         );
         assert_eq!(
-            pick_default_station(&stations, Some("st-agent"), "Lush").map(|s| s.name),
-            Some("Lush".into())
+            pick_default_station(&stations, Some("st-beta"), "Alpha").map(|s| s.name),
+            Some("Alpha".into())
         );
     }
 
@@ -1305,12 +1321,12 @@ mod tests {
     fn resume_falls_back_to_default_when_current_missing() {
         let stations = sample_stations();
         assert_eq!(
-            pick_resume_station(&stations, None, "Lush").map(|s| s.name),
-            Some("Lush".into())
+            pick_resume_station(&stations, None, "Alpha").map(|s| s.name),
+            Some("Alpha".into())
         );
         assert_eq!(
-            pick_resume_station(&stations, Some("st-removed"), "Lush").map(|s| s.name),
-            Some("Lush".into())
+            pick_resume_station(&stations, Some("st-removed"), "Alpha").map(|s| s.name),
+            Some("Alpha".into())
         );
     }
 
@@ -1320,7 +1336,7 @@ mod tests {
         assert!(is_generic_radio_query("радио"));
         assert!(is_generic_radio_query("Интернет-радио"));
         assert!(is_generic_radio_query("обычное радио"));
-        assert!(!is_generic_radio_query("Secret Agent"));
+        assert!(!is_generic_radio_query("Beta Station"));
         assert!(!is_generic_radio_query("джаз"));
     }
 
@@ -1338,9 +1354,9 @@ mod tests {
         let settings: Map<String, Value> = serde_json::from_value(json!({
             "stations": [
                 {
-                    "name": "DFM",
-                    "url": "https://hls-01-dfm.hostingradio.ru/dfm/96/playlist.m3u8",
-                    "icon": "https://example.com/dfm.png"
+                    "name": "StationOne",
+                    "url": "https://stream.example.com/live/96/playlist.m3u8",
+                    "icon": "https://example.com/logo.png"
                 },
                 {
                     "name": "BadIcon",
@@ -1352,7 +1368,7 @@ mod tests {
         .unwrap();
         let parsed = parse_stations(&settings);
         assert_eq!(parsed.len(), 2);
-        assert_eq!(station_to_track(&parsed[0], "")["Art"], "https://example.com/dfm.png");
+        assert_eq!(station_to_track(&parsed[0], "")["Art"], "https://example.com/logo.png");
         assert_eq!(station_to_track(&parsed[1], "")["Art"], "");
     }
 
@@ -1368,5 +1384,28 @@ mod tests {
         assert!((parse_radio_volume(&over) - 1.0).abs() < 1e-6);
         let under: Map<String, Value> = serde_json::from_value(json!({"volume": -20})).unwrap();
         assert!((parse_radio_volume(&under) - 0.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn parses_optional_station_referer() {
+        let settings: Map<String, Value> = serde_json::from_value(json!({
+            "stations": [
+                {
+                    "name": "ExampleRef",
+                    "url": "https://stream.example.com/hls/128.m3u8",
+                    "referer": " https://example.com/ "
+                },
+                {
+                    "name": "BadRef",
+                    "url": "https://example.com/stream.mp3",
+                    "referer": "javascript:alert(1)"
+                }
+            ]
+        }))
+        .unwrap();
+        let parsed = parse_stations(&settings);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].referer, "https://example.com/");
+        assert_eq!(parsed[1].referer, "");
     }
 }

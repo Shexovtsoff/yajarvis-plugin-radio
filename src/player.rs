@@ -339,6 +339,7 @@ fn decode_thread(
 
 pub async fn play_stream(
     url: String,
+    referer: String,
     host: HostLink,
     helper: Option<PathBuf>,
     cancel: Arc<AtomicBool>,
@@ -347,10 +348,18 @@ pub async fn play_stream(
     on_progress: impl Fn(f64) + Send + 'static,
     on_ready: impl Fn() + Send + 'static,
 ) -> Result<(), String> {
+    let mut headers = reqwest::header::HeaderMap::new();
+    let ref_trimmed = referer.trim();
+    if !ref_trimmed.is_empty()
+        && let Ok(val) = reqwest::header::HeaderValue::from_str(ref_trimmed)
+    {
+        headers.insert(reqwest::header::REFERER, val);
+    }
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(3600 * 24))
         .user_agent(USER_AGENT)
+        .default_headers(headers)
         .build()
         .map_err(|e| format!("ошибка HTTP-клиента: {e}"))?;
 

@@ -226,14 +226,14 @@ mod tests {
         let sample = concat!(
             "StreamTitle='<?xml version=\"1.0\" encoding=\"utf-8\" ?>",
             "<ELEM_LIST><ELEM PLAYER_ID=\"OBJID_PLAY_X1\" PLAYER_NAME=\"Плеер\" ",
-            "SCH_ID=\"9\" SCH_NAME=\"Тюмень Радио КНИГА\" STATUS=\"preloaded\">",
+            "SCH_ID=\"9\" SCH_NAME=\"Пример Радио\" STATUS=\"preloaded\">",
             "<BLK_TYPE>Б</BLK_TYPE><TYPE>М</TYPE>",
-            "<NAME>Дидюля -Голос сфер</NAME><ARTIST>ДИДЮЛЯ</ARTIST>",
-            "<AUTHOR>Дидюля В.</AUTHOR><ALBUM>Легенда</ALBUM><DBID>4481</DBID>';\0"
+            "<NAME>Пример Артист - Название трека</NAME><ARTIST>ПРИМЕР АРТИСТ</ARTIST>",
+            "<AUTHOR>Артист П.</AUTHOR><ALBUM>Альбом</ALBUM><DBID>4481</DBID>';\0"
         );
         assert_eq!(
             parse_stream_title(sample.as_bytes()),
-            Some("Дидюля -Голос сфер".to_string())
+            Some("Пример Артист - Название трека".to_string())
         );
         let separate = "StreamTitle='<?xml version=\"1.0\"?><ELEM_LIST><ELEM><NAME>Blue &amp; Green</NAME><ARTIST>Miles Davis</ARTIST></ELEM></ELEM_LIST>';";
         assert_eq!(

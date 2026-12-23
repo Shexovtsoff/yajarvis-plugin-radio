@@ -1,7 +1,7 @@
 {
   "id": "radio",
   "name": "Радио",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Интернет-радио с поддержкой MP3, AAC, Ogg, FLAC, WAV, HLS (.m3u8), названий треков в потоке (ICY) и быстрых голосовых команд",
   "author": "Shexovtsoff",
   "homepage": "https://github.com/Shexovtsoff/yajarvis-plugin-radio",
@@ -48,6 +48,12 @@
           "label": "Иконка / обложка (URL, необязательно)",
           "type": "text",
           "hint": "Прямая ссылка http:// или https:// на картинку. Хранится только URL, на колонке не скачивается."
+        },
+        {
+          "key": "referer",
+          "label": "Referer (URL сайта, необязательно)",
+          "type": "text",
+          "hint": "Например, https://example.com/ — для потоков, которые отвечают 403/404 без нужного заголовка Referer."
         },
         {
           "key": "genre",
