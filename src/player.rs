@@ -30,7 +30,7 @@ const CHANNELS: usize = 2;
 const FRAME_SAMPLES: usize = 960; // 20 ms at 48 kHz
 const FRAME_BYTES: usize = FRAME_SAMPLES * CHANNELS * 2; // 3840 bytes
 const BYTES_PER_SEC: f64 = (OUT_RATE * CHANNELS * 2) as f64;
-const USER_AGENT: &str = "YaJarvis-Radio-Rust/0.1";
+const USER_AGENT: &str = "YaJarvis-Radio/0.1";
 
 pub fn mini1_helper(data: &Path) -> Option<PathBuf> {
     data.ancestors()
@@ -158,14 +158,14 @@ impl RoomOutput {
                 if !self.logged_ok {
                     self.logged_ok = true;
                     eprintln!(
-                        "radio-rust: music.pcm active={} paced={} device={:?}",
+                        "radio: music.pcm active={} paced={} device={:?}",
                         v["active"], v["paced"], v["device"]
                     );
                 }
                 v
             }
             Err(err) => {
-                eprintln!("radio-rust: music.pcm unavailable ({err}), falling back to local output");
+                eprintln!("radio: music.pcm unavailable ({err}), falling back to local output");
                 self.active = false;
                 self.paced = true;
                 self.probe = None;
@@ -247,7 +247,7 @@ fn decode_thread(
         .make(&track.codec_params, &DecoderOptions::default())
         .map_err(|e| format!("не удалось создать декодер: {e}"))?;
     eprintln!(
-        "radio-rust: decoder ready codec={:?} rate={:?} ch={:?}",
+        "radio: decoder ready codec={:?} rate={:?} ch={:?}",
         track.codec_params.codec,
         track.codec_params.sample_rate,
         track.codec_params.channels.map(|c| c.count())
@@ -373,7 +373,7 @@ pub async fn play_stream(
         let mut hint = Hint::new();
         hint.with_extension(session.first_ext);
         eprintln!(
-            "radio-rust: HLS connected {} (ext={}, target={}s, segments={})",
+            "radio: HLS connected {} (ext={}, target={}s, segments={})",
             session.media_url,
             session.first_ext,
             session.initial_playlist.target_duration,
@@ -410,7 +410,7 @@ pub async fn play_stream(
             let mut hint = Hint::new();
             hint.with_extension(session.first_ext);
             eprintln!(
-                "radio-rust: HLS connected {} (ext={}, target={}s)",
+                "radio: HLS connected {} (ext={}, target={}s)",
                 session.media_url, session.first_ext, session.initial_playlist.target_duration
             );
             let task = tokio::spawn(hls::run_hls_loop(
@@ -431,7 +431,7 @@ pub async fn play_stream(
             let hint = hint_for(&url, content_type.as_deref());
 
             eprintln!(
-                "radio-rust: connected {url} (ct={}, icy-metaint={:?})",
+                "radio: connected {url} (ct={}, icy-metaint={:?})",
                 content_type.as_deref().unwrap_or("?"),
                 metaint
             );
@@ -447,12 +447,12 @@ pub async fn play_stream(
                             }
                         }
                         Ok(Some(Err(e))) => {
-                            eprintln!("radio-rust: stream read error: {e}");
+                            eprintln!("radio: stream read error: {e}");
                             break;
                         }
                         Ok(None) => break,
                         Err(_) => {
-                            eprintln!("radio-rust: stream read timeout");
+                            eprintln!("radio: stream read timeout");
                             break;
                         }
                     }
@@ -489,7 +489,7 @@ pub async fn play_stream(
         };
         if !announced {
             announced = true;
-            eprintln!("radio-rust: first PCM frame ready");
+            eprintln!("radio: first PCM frame ready");
             on_ready();
         }
         let target_gain = volume();

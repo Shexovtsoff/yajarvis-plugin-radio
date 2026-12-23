@@ -484,7 +484,7 @@ impl RadioPlugin {
         let liked = active
             && current.is_some_and(|c| st.favorites.contains(&c.id));
         json!({
-            "source": "radio-rust",
+            "source": "radio",
             "source_name": "Радио",
             "playing": st.phase == Phase::Playing,
             "paused": st.phase == Phase::Paused,
@@ -586,7 +586,7 @@ impl RadioPlugin {
                         }
                     };
                     if changed {
-                        eprintln!("radio-rust: ICY title -> {title}");
+                        eprintln!("radio: ICY title -> {title}");
                         let remote = build_remote_from_arc(&state_for_title);
                         let h = host_for_title.clone();
                         tokio::spawn(async move {
@@ -610,7 +610,7 @@ impl RadioPlugin {
             }
             let err_msg = result.err().unwrap_or_default();
             if !err_msg.is_empty() {
-                eprintln!("radio-rust: playback error ({name}): {err_msg}");
+                eprintln!("radio: playback error ({name}): {err_msg}");
             }
             let should_emit = {
                 let mut st = state_for_end.lock().unwrap();
@@ -692,7 +692,7 @@ impl RadioPlugin {
         .map(|s| format!("\nСтанция по умолчанию: «{}».", s.name))
         .unwrap_or_default();
         format!(
-            "{}{}\n\nЕсли человек не просил перечислить список, а просто хочет включить радио — не зачитывай список, сразу вызови play_music с source=\"radio-rust\" и query=\"радио\". Для конкретной станции передай её точное название в query. Для паузы, стопа и переключения используй music_control.",
+            "{}{}\n\nЕсли человек не просил перечислить список, а просто хочет включить радио — не зачитывай список, сразу вызови play_music с source=\"radio\" и query=\"радио\". Для конкретной станции передай её точное название в query. Для паузы, стопа и переключения используй music_control.",
             lines.join("\n"),
             default_note
         )
@@ -735,7 +735,7 @@ impl RadioPlugin {
                 let st = self.state.lock().unwrap();
                 (st.phase, st.current_id.clone())
             };
-            eprintln!("radio-rust: music op={op} args={args} phase={phase:?} cur={cur_id:?}");
+            eprintln!("radio: music op={op} args={args} phase={phase:?} cur={cur_id:?}");
         }
         let ok = |val: Value| json!({ "value": val, "state": self.remote_state() });
         let err = |msg: String| json!({ "error": msg, "state": self.remote_state() });
@@ -956,7 +956,7 @@ impl Plugin for RadioPlugin {
         vec![json!({
             "type": "function",
             "name": "radio_rs_list_stations",
-            "description": "Возвращает список настроенных пользователем интернет-радиостанций (названия, синонимы и жанры) для плагина «Радио». Вызывай ТОЛЬКО если человек просит перечислить или выбрать станцию либо называет жанр/настроение. Если человек просто сказал «включи радио» без названия и жанра — НЕ вызывай этот инструмент и НЕ перечисляй станции, а СРАЗУ вызывай play_music с source=\"radio-rust\" и query=\"радио\" (включится станция по умолчанию или последняя). Для конкретной станции из списка вызывай play_music с source=\"radio-rust\" и query=\"<точное название станции>\".",
+            "description": "Возвращает список настроенных пользователем интернет-радиостанций (названия, синонимы и жанры) для плагина «Радио». Вызывай ТОЛЬКО если человек просит перечислить или выбрать станцию либо называет жанр/настроение. Если человек просто сказал «включи радио» без названия и жанра — НЕ вызывай этот инструмент и НЕ перечисляй станции, а СРАЗУ вызывай play_music с source=\"radio\" и query=\"радио\" (включится станция по умолчанию или последняя). Для конкретной станции из списка вызывай play_music с source=\"radio\" и query=\"<точное название станции>\".",
             "parameters": {
                 "type": "object",
                 "properties": {}
@@ -1046,7 +1046,7 @@ impl Plugin for RadioPlugin {
                     if q.is_empty() {
                         return Ok(Value::Null);
                     }
-                    eprintln!("radio-rust: command={q:?}");
+                    eprintln!("radio: command={q:?}");
                     if matches!(
                         q.as_str(),
                         "выключи радио" | "останови радио" | "стоп радио" | "отключи радио"

@@ -493,6 +493,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 [[package]]
 name = "jarvis-plugin-sdk"
 version = "0.1.0"
+source = "git+https://github.com/newfpv/YaJarvis?tag=v0.11.2#e07a6c2e624bd7d67612d26fe8131f1c25290725"
 dependencies = [
  "serde_json",
  "tokio",
@@ -670,8 +671,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 
 [[package]]
-name = "radio-rust"
-version = "0.1.0"
+name = "radio"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "futures-util",

@@ -531,15 +531,15 @@ pub async fn run_hls_loop(
             {
                 Ok(Ok(r)) if r.status().is_success() => r,
                 Ok(Ok(r)) => {
-                    eprintln!("radio-rust: HLS segment HTTP {}", r.status().as_u16());
+                    eprintln!("radio: HLS segment HTTP {}", r.status().as_u16());
                     continue;
                 }
                 Ok(Err(e)) => {
-                    eprintln!("radio-rust: HLS segment error: {e}");
+                    eprintln!("radio: HLS segment error: {e}");
                     continue;
                 }
                 Err(_) => {
-                    eprintln!("radio-rust: HLS segment timeout");
+                    eprintln!("radio: HLS segment timeout");
                     continue;
                 }
             };
@@ -555,7 +555,7 @@ pub async fn run_hls_loop(
                 let extracted = ts_demuxer.extract_audio(payload);
                 if extracted.is_empty() {
                     if ts_demuxer.codec().is_none() {
-                        eprintln!("radio-rust: HLS MPEG-TS segment has no supported AAC/MP3 audio PID");
+                        eprintln!("radio: HLS MPEG-TS segment has no supported AAC/MP3 audio PID");
                         return;
                     }
                     continue;
@@ -563,7 +563,7 @@ pub async fn run_hls_loop(
                 if !logged_ts_codec {
                     logged_ts_codec = true;
                     eprintln!(
-                        "radio-rust: HLS MPEG-TS demux active (codec={:?}, bytes={})",
+                        "radio: HLS MPEG-TS demux active (codec={:?}, bytes={})",
                         ts_demuxer.codec(),
                         extracted.len()
                     );
@@ -586,7 +586,7 @@ pub async fn run_hls_loop(
             Ok(body) => {
                 let next = parse_media_playlist(&body, &media_url);
                 if next.encrypted {
-                    eprintln!("radio-rust: HLS stream switched to encrypted");
+                    eprintln!("radio: HLS stream switched to encrypted");
                     return;
                 }
                 if !next.segments.is_empty() {
@@ -594,7 +594,7 @@ pub async fn run_hls_loop(
                 }
             }
             Err(e) => {
-                eprintln!("radio-rust: HLS refresh error: {e}");
+                eprintln!("radio: HLS refresh error: {e}");
             }
         }
     }
