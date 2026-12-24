@@ -11,7 +11,7 @@
   "api": 2,
   "category": "media",
   "icon": "radio",
-  "min_core": "0.11.2",
+  "min_core": "0.11.3",
   "reboot_on_update": false,
   "provides": ["music", "tools", "commands"],
   "permissions": ["music.pcm", "tools", "commands"],
