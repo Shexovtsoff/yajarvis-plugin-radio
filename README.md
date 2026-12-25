@@ -76,6 +76,8 @@
 ```sh
 # Локальные тесты и сборка arm64 (нужны rustc, zig и python3)
 PLUGIN_ARCHES=arm64 RUN_TESTS=1 ./build.sh
+# Станции на Android (вместо zig нужен ANDROID_NDK_HOME)
+PLUGIN_ARCHES=android-arm64 ./build.sh
 ```
 
 Релизы для `arm64` и `armv7` автоматически тестирует (`cargo test`), собирает и публикует GitHub Actions (`.github/workflows/release.yml`) при пуше тега `v*`.
