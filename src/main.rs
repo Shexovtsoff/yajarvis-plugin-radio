@@ -24,6 +24,7 @@ use url::Url;
 const MAX_STATIONS: usize = 100;
 const LAST_STATION_FILE: &str = "last_station.txt";
 const FAVORITES_FILE: &str = "favorites.json";
+const QUEUE_ORDER_FILE: &str = "queue_order.json";
 
 #[derive(Clone, Debug)]
 struct Station {
@@ -47,6 +48,7 @@ enum Phase {
 
 struct State {
     stations: Vec<Station>,
+    settings_keys: Vec<(String, String)>,
     default_station: String,
     current_id: Option<String>,
     favorites: BTreeSet<String>,
@@ -63,6 +65,7 @@ impl Default for State {
     fn default() -> Self {
         Self {
             stations: Vec::new(),
+            settings_keys: Vec::new(),
             default_station: String::new(),
             current_id: None,
             favorites: BTreeSet::new(),
@@ -75,6 +78,92 @@ impl Default for State {
             task: None,
         }
     }
+}
+
+fn station_keys(stations: &[Station]) -> Vec<(String, String)> {
+    stations
+        .iter()
+        .map(|s| (s.name.clone(), s.url.clone()))
+        .collect()
+}
+
+fn apply_saved_order(stations: Vec<Station>, saved_ids: &[String]) -> Vec<Station> {
+    if saved_ids.is_empty() || stations.len() < 2 {
+        return stations;
+    }
+    let mut remaining = stations;
+    let mut ordered = Vec::with_capacity(remaining.len());
+    for id in saved_ids {
+        if let Some(pos) = remaining.iter().position(|s| s.id == *id) {
+            ordered.push(remaining.remove(pos));
+        }
+    }
+    ordered.extend(remaining);
+    ordered
+}
+
+fn next_station_indices(stations: &[Station], current_id: Option<&str>) -> (usize, Vec<usize>) {
+    if stations.is_empty() {
+        return (0, Vec::new());
+    }
+    let start = current_id
+        .and_then(|id| stations.iter().position(|s| s.id == id))
+        .unwrap_or(0);
+    let len = stations.len();
+    let indices = (1..len).map(|offset| (start + offset) % len).collect();
+    (start, indices)
+}
+
+fn reorder_next_stations(
+    stations: &mut Vec<Station>,
+    current_id: Option<&str>,
+    index: usize,
+    to: usize,
+    expected: &str,
+    target: &str,
+) -> Result<bool, String> {
+    let (start, next_indices) = next_station_indices(stations, current_id);
+    if next_indices.is_empty() {
+        return Err("Очередь пуста.".into());
+    }
+    let (Some(&from_pos), Some(&to_pos)) = (next_indices.get(index), next_indices.get(to)) else {
+        return Err("Неверная позиция в очереди.".into());
+    };
+    if stations[from_pos].id != expected || stations[to_pos].id != target {
+        return Err("Очередь уже изменилась.".into());
+    }
+    if index == to {
+        return Ok(false);
+    }
+    let anchor = stations[start].clone();
+    let mut next_items: Vec<Station> = next_indices.iter().map(|&i| stations[i].clone()).collect();
+    let moved = next_items.remove(index);
+    next_items.insert(to, moved);
+    let mut rebuilt = Vec::with_capacity(stations.len());
+    rebuilt.push(anchor);
+    rebuilt.extend(next_items);
+    *stations = rebuilt;
+    Ok(true)
+}
+
+fn resolve_next_station(
+    stations: &[Station],
+    current_id: Option<&str>,
+    index: usize,
+    expected: Option<&str>,
+) -> Result<Station, String> {
+    let (_, next_indices) = next_station_indices(stations, current_id);
+    let Some(&pos) = next_indices.get(index) else {
+        return Err("Неверная позиция в очереди.".into());
+    };
+    let station = &stations[pos];
+    if let Some(exp) = expected
+        && !exp.is_empty()
+        && station.id != exp
+    {
+        return Err("Очередь уже изменилась.".into());
+    }
+    Ok(station.clone())
 }
 
 fn norm(raw: &str) -> String {
@@ -383,7 +472,13 @@ struct RadioPlugin {
 impl RadioPlugin {
     fn new(settings: &Map<String, Value>, host: HostLink) -> Self {
         let data_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let stations = parse_stations(settings);
+        let raw_stations = parse_stations(settings);
+        let settings_keys = station_keys(&raw_stations);
+        let saved_order: Vec<String> = std::fs::read_to_string(data_dir.join(QUEUE_ORDER_FILE))
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+            .unwrap_or_default();
+        let stations = apply_saved_order(raw_stations, &saved_order);
         let saved_id = std::fs::read_to_string(data_dir.join(LAST_STATION_FILE))
             .ok()
             .map(|s| s.trim().to_string())
@@ -404,6 +499,7 @@ impl RadioPlugin {
             host,
             state: Arc::new(Mutex::new(State {
                 stations,
+                settings_keys,
                 default_station,
                 current_id: saved_id,
                 favorites,
@@ -474,14 +570,11 @@ impl RadioPlugin {
         } else {
             empty_track()
         };
-        let mut next = Vec::new();
-        if st.stations.len() > 1 {
-            let start = cur_idx.unwrap_or(0);
-            for offset in 1..st.stations.len() {
-                let s = &st.stations[(start + offset) % st.stations.len()];
-                next.push(station_to_track(s, ""));
-            }
-        }
+        let (_, next_indices) = next_station_indices(&st.stations, st.current_id.as_deref());
+        let next: Vec<Value> = next_indices
+            .iter()
+            .map(|&i| station_to_track(&st.stations[i], ""))
+            .collect();
         let liked_ids: Vec<String> = st
             .favorites
             .iter()
@@ -505,7 +598,7 @@ impl RadioPlugin {
             "next": next,
             "queue": st.stations.len().saturating_sub(1),
             "wave": false,
-            "can_reorder": false,
+            "can_reorder": st.stations.len() > 2,
             "repeat_mode": "off",
             "radio": true,
             "repeat": false,
@@ -711,6 +804,16 @@ impl RadioPlugin {
         if let Ok(raw) = serde_json::to_string_pretty(&favs.iter().collect::<Vec<_>>()) {
             let _ = std::fs::write(self.data_dir.join(FAVORITES_FILE), raw);
         }
+    }
+
+    fn save_queue_order(&self, ids: &[String]) {
+        if let Ok(raw) = serde_json::to_string_pretty(ids) {
+            let _ = std::fs::write(self.data_dir.join(QUEUE_ORDER_FILE), raw);
+        }
+    }
+
+    fn clear_queue_order(&self) {
+        let _ = std::fs::remove_file(self.data_dir.join(QUEUE_ORDER_FILE));
     }
 
     fn set_liked(&self, station_id: Option<&str>, liked: bool) -> Result<bool, String> {
@@ -919,6 +1022,62 @@ impl RadioPlugin {
                 Ok(station) => ok(station_to_track(&station, "")),
                 Err(e) => err(e),
             },
+            "queue_move" => {
+                let (Some(index), Some(to), Some(expected), Some(target)) = (
+                    args["index"].as_u64(),
+                    args["to"].as_u64(),
+                    args["expected"].as_str(),
+                    args["target"].as_str(),
+                ) else {
+                    return err("Укажите обе позиции и идентификаторы станций.".into());
+                };
+                let saved = {
+                    let mut st = self.state.lock().unwrap();
+                    let cur = st.current_id.clone();
+                    match reorder_next_stations(
+                        &mut st.stations,
+                        cur.as_deref(),
+                        index as usize,
+                        to as usize,
+                        expected,
+                        target,
+                    ) {
+                        Ok(changed) => {
+                            if changed {
+                                Some(st.stations.iter().map(|s| s.id.clone()).collect::<Vec<_>>())
+                            } else {
+                                None
+                            }
+                        }
+                        Err(e) => return err(e),
+                    }
+                };
+                if let Some(ids) = saved {
+                    self.save_queue_order(&ids);
+                }
+                ok(self.build_snapshot())
+            }
+            "queue_play" => {
+                let Some(index) = args["index"].as_u64() else {
+                    return err("Неверный номер в очереди.".into());
+                };
+                let expected = args["expected"].as_str();
+                let target = {
+                    let st = self.state.lock().unwrap();
+                    resolve_next_station(&st.stations, st.current_id.as_deref(), index as usize, expected)
+                };
+                let station = match target {
+                    Ok(s) => s,
+                    Err(e) => return err(e),
+                };
+                match self.start_station(station.clone()) {
+                    Ok(()) => ok(station_to_track(&station, "")),
+                    Err(e) => err(e),
+                }
+            }
+            "unqueue" | "queue_remove" => {
+                err("Удалять и добавлять станции можно в настройках плагина «Радио».".into())
+            }
             _ => ok(self.remote_state()),
         }
     }
@@ -978,25 +1137,46 @@ impl Plugin for RadioPlugin {
         self.radio_volume.store(vol.to_bits(), Ordering::Relaxed);
         self.update_effective_gain();
         let next = parse_stations(&settings);
+        let next_keys = station_keys(&next);
         let def = settings
             .get("default_station")
             .and_then(Value::as_str)
             .unwrap_or("")
             .trim()
             .to_string();
-        let should_stop = {
+        let (should_stop, order_reset) = {
             let mut st = self.state.lock().unwrap();
-            st.stations = next;
+            let order_reset = next_keys != st.settings_keys;
+            if order_reset {
+                st.stations = next;
+                st.settings_keys = next_keys;
+            } else {
+                let by_id: std::collections::HashMap<&str, &Station> =
+                    next.iter().map(|s| (s.id.as_str(), s)).collect();
+                for cur in &mut st.stations {
+                    if let Some(updated) = by_id.get(cur.id.as_str()) {
+                        cur.icon = updated.icon.clone();
+                        cur.referer = updated.referer.clone();
+                        cur.genre = updated.genre.clone();
+                        cur.genre_norm = updated.genre_norm.clone();
+                        cur.aliases = updated.aliases.clone();
+                    }
+                }
+            }
             st.default_station = def;
-            if let Some(id) = st.current_id.as_deref()
+            let stop = if let Some(id) = st.current_id.as_deref()
                 && !st.stations.iter().any(|s| s.id == id)
             {
                 st.current_id = None;
                 st.phase != Phase::Idle
             } else {
                 false
-            }
+            };
+            (stop, order_reset)
         };
+        if order_reset {
+            self.clear_queue_order();
+        }
         if should_stop {
             self.halt(false);
             self.emit_state();
@@ -1407,5 +1587,65 @@ mod tests {
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[0].referer, "https://example.com/");
         assert_eq!(parsed[1].referer, "");
+    }
+
+    fn four_stations() -> Vec<Station> {
+        ["a", "b", "c", "d"]
+            .into_iter()
+            .map(|k| Station {
+                id: format!("st-{k}"),
+                name: k.to_ascii_uppercase(),
+                name_norm: k.into(),
+                url: format!("https://stream.example.com/{k}.mp3"),
+                icon: String::new(),
+                referer: String::new(),
+                genre: String::new(),
+                genre_norm: String::new(),
+                aliases: Vec::new(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn queue_move_reorders_circular_next_list_and_validates_ids() {
+        let mut stations = four_stations();
+        // Current is st-b -> next is [st-c, st-d, st-a].
+        let changed = reorder_next_stations(&mut stations, Some("st-b"), 2, 0, "st-a", "st-c")
+            .expect("reorder should succeed");
+        assert!(changed);
+        let ids: Vec<&str> = stations.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, vec!["st-b", "st-a", "st-c", "st-d"]);
+
+        let (_, next_idx) = next_station_indices(&stations, Some("st-b"));
+        let next_ids: Vec<&str> = next_idx.iter().map(|&i| stations[i].id.as_str()).collect();
+        assert_eq!(next_ids, vec!["st-a", "st-c", "st-d"]);
+
+        // Same position is a no-op.
+        assert!(!reorder_next_stations(&mut stations, Some("st-b"), 1, 1, "st-c", "st-c").unwrap());
+
+        // Stale IDs or out-of-range positions fail without mutating.
+        assert!(reorder_next_stations(&mut stations, Some("st-b"), 0, 1, "st-wrong", "st-c").is_err());
+        assert!(reorder_next_stations(&mut stations, Some("st-b"), 0, 5, "st-a", "st-d").is_err());
+        let ids_after: Vec<&str> = stations.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids_after, vec!["st-b", "st-a", "st-c", "st-d"]);
+    }
+
+    #[test]
+    fn queue_play_resolves_relative_to_current_and_checks_expected() {
+        let stations = four_stations();
+        // Current is st-c -> next is [st-d, st-a, st-b].
+        let picked = resolve_next_station(&stations, Some("st-c"), 1, Some("st-a")).unwrap();
+        assert_eq!(picked.id, "st-a");
+        assert!(resolve_next_station(&stations, Some("st-c"), 1, Some("st-b")).is_err());
+        assert!(resolve_next_station(&stations, Some("st-c"), 3, None).is_err());
+    }
+
+    #[test]
+    fn saved_order_applies_and_appends_new_stations() {
+        let stations = four_stations();
+        let saved = vec!["st-d".into(), "st-missing".into(), "st-b".into()];
+        let ordered = apply_saved_order(stations, &saved);
+        let ids: Vec<&str> = ordered.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, vec!["st-d", "st-b", "st-a", "st-c"]);
     }
 }
