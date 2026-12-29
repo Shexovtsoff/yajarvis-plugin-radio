@@ -546,6 +546,7 @@ impl RadioPlugin {
             "playing": st.phase == Phase::Playing,
             "active": active,
             "paused": st.phase == Phase::Paused,
+            "mixed": true,
             "proposal": false,
             "personal_search": false,
             "repeat": false,
@@ -839,6 +840,113 @@ impl RadioPlugin {
         Ok(liked)
     }
 
+    fn render_live_page(&self, values: &Value) -> Value {
+        let st = self.state.lock().unwrap();
+        let mut names: Vec<String> = values["stations"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|row| row["name"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        if names.is_empty() {
+            names = st.stations.iter().map(|s| s.name.clone()).collect();
+        }
+        let hint = if names.is_empty() {
+            "Сначала добавьте станции в таблицу выше — их названия появятся здесь.".to_string()
+        } else {
+            let preview: Vec<&str> = names.iter().take(12).map(String::as_str).collect();
+            let suffix = if names.len() > 12 {
+                format!(" и ещё {}", names.len() - 12)
+            } else {
+                String::new()
+            };
+            format!("Доступно станций: {} ({}{}). Запускается по фразе «включи радио».", names.len(), preview.join(", "), suffix)
+        };
+        json!({
+            "fields": {
+                "default_station": { "hint": hint }
+            }
+        })
+    }
+
+    fn render_widget(&self) -> Value {
+        let st = self.state.lock().unwrap();
+        let cur = st
+            .current_id
+            .as_deref()
+            .and_then(|id| st.stations.iter().find(|s| s.id == id));
+        let (badge, accent) = match st.phase {
+            Phase::Playing => ("Эфир", "ok"),
+            Phase::Paused => ("Пауза", "warn"),
+            Phase::Idle if !st.error.is_empty() => ("Ошибка", "bad"),
+            Phase::Idle => ("Выкл", ""),
+        };
+        let mut blocks: Vec<Value> = Vec::new();
+        if st.stations.is_empty() {
+            blocks.push(json!({
+                "type": "text",
+                "text": "Список станций пуст. Добавьте станции в настройках плагина «Радио».",
+                "muted": true
+            }));
+            return json!({
+                "title": "Радио",
+                "badge": badge,
+                "accent": accent,
+                "blocks": blocks
+            });
+        }
+        let main_val = cur.map_or("Не выбрана", |c| c.name.as_str());
+        let hint = if st.phase == Phase::Playing && !st.now_playing.is_empty() {
+            st.now_playing.as_str()
+        } else if !st.error.is_empty() {
+            st.error.as_str()
+        } else {
+            ""
+        };
+        blocks.push(json!({
+            "type": "stat",
+            "value": main_val,
+            "label": if st.phase == Phase::Playing { "сейчас играет" } else { "станция" },
+            "hint": hint,
+            "tone": if st.phase == Phase::Playing { "ok" } else { "" }
+        }));
+        let mut actions: Vec<Value> = Vec::new();
+        if st.phase == Phase::Playing {
+            actions.push(json!({ "label": "Пауза", "action": "pause", "primary": true }));
+            actions.push(json!({ "label": "Стоп", "action": "stop", "danger": true }));
+        } else {
+            actions.push(json!({ "label": "Включить", "action": "play", "primary": true }));
+        }
+        if st.stations.len() > 1 {
+            actions.push(json!({ "label": "Пред.", "action": "prev" }));
+            actions.push(json!({ "label": "След.", "action": "next" }));
+        }
+        blocks.push(json!({ "type": "actions", "items": actions }));
+        let mut quick: Vec<Value> = Vec::new();
+        for s in st.stations.iter().take(6) {
+            let is_cur = st.current_id.as_deref() == Some(s.id.as_str()) && st.phase == Phase::Playing;
+            let fav = st.favorites.contains(&s.id);
+            quick.push(json!({
+                "label": s.name,
+                "value": if is_cur { "▶" } else if fav { "★" } else { "" },
+                "tone": if is_cur { "ok" } else { "" }
+            }));
+        }
+        if !quick.is_empty() {
+            blocks.push(json!({ "type": "list", "items": quick }));
+        }
+        json!({
+            "title": "Радио",
+            "subtitle": format!("Станций: {}", st.stations.len()),
+            "badge": badge,
+            "accent": accent,
+            "blocks": blocks
+        })
+    }
+
     fn handle_music(&self, params: &Value) -> Value {
         let op = params["op"].as_str().unwrap_or("");
         let args = &params["args"];
@@ -1110,6 +1218,7 @@ fn build_remote_from_arc(state: &Arc<Mutex<State>>) -> Value {
         "playing": st.phase == Phase::Playing,
         "active": active,
         "paused": st.phase == Phase::Paused,
+        "mixed": true,
         "proposal": false,
         "personal_search": false,
         "repeat": false,
@@ -1200,6 +1309,47 @@ impl Plugin for RadioPlugin {
                     Ok(Value::Null)
                 }
                 "music" => Ok(self.handle_music(&params)),
+                "panel.page.render" => Ok(self.render_live_page(&params["values"])),
+                "panel.widget.render" => Ok(self.render_widget()),
+                "panel.widget.action" => {
+                    let action = params["action"].as_str().unwrap_or("");
+                    let msg = match action {
+                        "play" => {
+                            let Some(station) = self.pick_current_or_default() else {
+                                return Err("Список радиостанций пуст.".into());
+                            };
+                            self.start_station(station.clone())?;
+                            self.emit_state();
+                            format!("Включил «{}»", station.name)
+                        }
+                        "pause" => {
+                            self.halt(true);
+                            self.emit_state();
+                            "Пауза".into()
+                        }
+                        "stop" => {
+                            self.halt(false);
+                            self.emit_state();
+                            "Остановлено".into()
+                        }
+                        "next" => {
+                            let s = self.step(1)?;
+                            self.emit_state();
+                            format!("Включил «{}»", s.name)
+                        }
+                        "prev" => {
+                            let s = self.step(-1)?;
+                            self.emit_state();
+                            format!("Включил «{}»", s.name)
+                        }
+                        _ => return Err(format!("Неизвестное действие виджета: {action}")),
+                    };
+                    let mut out = self.render_widget();
+                    if let Some(obj) = out.as_object_mut() {
+                        obj.insert("message".into(), json!(msg));
+                    }
+                    Ok(out)
+                }
                 "panel.action" => {
                     let action = params["action"].as_str().unwrap_or("");
                     if action != "check-stations" {
@@ -1647,5 +1797,17 @@ mod tests {
         let ordered = apply_saved_order(stations, &saved);
         let ids: Vec<&str> = ordered.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(ids, vec!["st-d", "st-b", "st-a", "st-c"]);
+    }
+
+    #[test]
+    fn remote_state_marks_mixed_true() {
+        let state = Arc::new(Mutex::new(State {
+            stations: sample_stations(),
+            current_id: Some("st-alpha".into()),
+            phase: Phase::Playing,
+            ..State::default()
+        }));
+        let remote = build_remote_from_arc(&state);
+        assert_eq!(remote["mixed"], true);
     }
 }
