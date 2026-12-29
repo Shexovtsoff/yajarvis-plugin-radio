@@ -2,8 +2,9 @@
 set -eu
 cd "$(dirname "$0")"
 : "${ZIG:=zig}"
-ZIG=$(command -v "$ZIG")
-export ZIG
+for arch in ${PLUGIN_ARCHES:-arm64}; do
+    if [ "$arch" != android-arm64 ]; then ZIG=$(command -v "$ZIG"); export ZIG; break; fi
+done
 tools="$PWD/target/zig-tools"
 out="$PWD/dist"
 mkdir -p "$tools" "$out"
@@ -44,10 +45,20 @@ for arch in ${PLUGIN_ARCHES:-arm64}; do
             target=armv7-unknown-linux-musleabihf
             export JARVIS_ZIG_TARGET=arm-linux-musleabihf JARVIS_ZIG_CPU=cortex_a7
             ;;
+        android-arm64)
+            # Станции на Android: bionic и clang из NDK вместо musl и zig.
+            target=aarch64-linux-android
+            ;;
         *) echo "Unknown architecture: $arch" >&2; exit 1 ;;
     esac
     env_target=$(printf '%s' "$target" | tr - _)
-    export "CC_$env_target=$tools/cc" "AR_$env_target=$tools/ar"
+    if [ "$arch" = android-arm64 ]; then
+        ndk_bin=$(echo "${ANDROID_NDK_HOME:?нужен Android NDK r25 или новее}"/toolchains/llvm/prebuilt/*/bin)
+        export "CC_$env_target=$ndk_bin/aarch64-linux-android23-clang" "AR_$env_target=$ndk_bin/llvm-ar"
+        export "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$ndk_bin/aarch64-linux-android23-clang"
+    else
+        export "CC_$env_target=$tools/cc" "AR_$env_target=$tools/ar"
+    fi
     cargo build --release --target "$target" --config "$PATCH_CFG"
     python3 - "$arch" "target/$target/release/plugin" "$out/jarvis-plugin-$arch.zip" <<'PY'
 import hashlib, json, os, sys, zipfile
