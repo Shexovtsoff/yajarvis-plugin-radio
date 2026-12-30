@@ -40,14 +40,16 @@ jobs:
           }
           pack aarch64-unknown-linux-musl arm64
           pack armv7-unknown-linux-musleabihf armv7
+          sha256sum jarvis-plugin-arm64.zip jarvis-plugin-armv7.zip > SHA256SUMS
+          cat SHA256SUMS
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
-            gh release upload "${GITHUB_REF_NAME}" jarvis-plugin-arm64.zip jarvis-plugin-armv7.zip --clobber
+            gh release upload "${GITHUB_REF_NAME}" jarvis-plugin-arm64.zip jarvis-plugin-armv7.zip SHA256SUMS --clobber
           else
-            gh release create "${GITHUB_REF_NAME}" jarvis-plugin-arm64.zip jarvis-plugin-armv7.zip \
+            gh release create "${GITHUB_REF_NAME}" jarvis-plugin-arm64.zip jarvis-plugin-armv7.zip SHA256SUMS \
               --title "${GITHUB_REF_NAME}" --generate-notes
           fi
 
@@ -75,4 +77,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.release_tag || github.ref_name }}
-        run: gh release upload "$TAG" dist/jarvis-plugin-android-arm64.zip --clobber
+        run: |
+          if gh release download "$TAG" -p SHA256SUMS -O SHA256SUMS --clobber 2>/dev/null; then
+            grep -v 'jarvis-plugin-android-arm64.zip' SHA256SUMS > SHA256SUMS.tmp || true
+            mv SHA256SUMS.tmp SHA256SUMS
+          fi
+          (cd dist && sha256sum jarvis-plugin-android-arm64.zip) >> SHA256SUMS
+          cat SHA256SUMS
+          gh release upload "$TAG" dist/jarvis-plugin-android-arm64.zip SHA256SUMS --clobber
