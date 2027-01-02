@@ -1,8 +1,10 @@
 //! Lightweight HLS (.m3u8) live-audio fetcher for AAC/MP3 segments.
-//! Supports master playlists (preferring AAC-LC `mp4a.40.2`), `#EXT-X-DATERANGE`
-//! track titles (`X-ARTIST` / `X-TITLE`), raw ADTS `.aac` segments (stripping
+//! Supports master playlists (preferring AAC-LC `mp4a.40.2`), track titles from
+//! `#EXT-X-DATERANGE`, `#EXTINF` and timed ID3 tags (`0x15` in MPEG-TS), raw ADTS `.aac` segments (stripping
 //! leading ID3v2 tags as used by some Icecast/HLS CDNs), and MPEG-TS (`.ts`) segments
 //! carrying ADTS AAC (`0x0F`) or MPEG audio/MP3 (`0x03`/`0x04`).
+use crate::icy::Chunk;
+use crate::meta::{self, Event, Info, Track};
 use std::{
     collections::VecDeque,
     sync::{
@@ -19,7 +21,10 @@ const MAX_SEEN_SEGMENTS: usize = 64;
 pub struct MediaPlaylist {
     pub target_duration: u64,
     pub segments: Vec<String>,
-    pub title: Option<String>,
+    /// Track named by the playlist as a whole.
+    pub track: Option<Track>,
+    /// Track named next to a segment, by its index in `segments`.
+    pub labels: Vec<Option<Track>>,
     pub encrypted: bool,
 }
 
@@ -81,6 +86,25 @@ fn codec_ext_from_codecs(codecs: &str) -> Option<&'static str> {
     }
 }
 
+/// Bitrate promised by the master playlist for `url`, kbit/s.
+fn variant_bitrate(body: &str, base_url: &str, url: &str) -> u32 {
+    let mut pending = 0;
+    for line in body.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if line.starts_with("#EXT-X-STREAM-INF:") {
+            pending = match attr_num(line, "AVERAGE-BANDWIDTH") {
+                0 => attr_num(line, "BANDWIDTH"),
+                n => n,
+            };
+        } else if !line.starts_with('#') {
+            if resolve_url(base_url, line).as_deref() == Some(url) {
+                return u32::try_from(pending / 1000).unwrap_or(0);
+            }
+            pending = 0;
+        }
+    }
+    0
+}
+
 fn pick_variant_with_ext(body: &str, base_url: &str) -> Option<(String, Option<&'static str>)> {
     let mut pending_inf: Option<&str> = None;
     let mut best: Option<(bool, u64, String, Option<&'static str>)> = None;
@@ -119,7 +143,9 @@ fn pick_variant_with_ext(body: &str, base_url: &str) -> Option<(String, Option<&
 pub fn parse_media_playlist(body: &str, base_url: &str) -> MediaPlaylist {
     let mut target_duration = 6u64;
     let mut segments = Vec::new();
-    let mut title: Option<String> = None;
+    let mut track: Option<Track> = None;
+    let mut labels = Vec::new();
+    let mut label = None;
     let mut encrypted = false;
 
     for raw_line in body.lines() {
@@ -137,20 +163,13 @@ pub fn parse_media_playlist(body: &str, base_url: &str) -> MediaPlaylist {
                 encrypted = true;
             }
         } else if line.starts_with("#EXT-X-DATERANGE:") {
-            let artist = attr_value(line, "X-ARTIST").map(str::trim).unwrap_or("");
-            let song = attr_value(line, "X-TITLE").map(str::trim).unwrap_or("");
-            let combined = match (artist.is_empty(), song.is_empty()) {
-                (false, false) => Some(format!("{artist} — {song}")),
-                (false, true) => Some(artist.to_string()),
-                (true, false) => Some(song.to_string()),
-                (true, true) => None,
-            };
-            if combined.is_some() {
-                title = combined;
-            }
+            track = meta::from_daterange(line).or(track);
+        } else if line.starts_with("#EXTINF:") {
+            label = meta::from_extinf(line);
         } else if !line.starts_with('#') {
             if let Some(seg) = resolve_url(base_url, line) {
                 segments.push(seg);
+                labels.push(label.take());
             }
         }
     }
@@ -158,9 +177,20 @@ pub fn parse_media_playlist(body: &str, base_url: &str) -> MediaPlaylist {
     MediaPlaylist {
         target_duration,
         segments,
-        title,
+        track,
+        labels,
         encrypted,
     }
+}
+
+/// Last track named by the ID3 tags a raw segment starts with.
+fn leading_track(mut data: &[u8]) -> Option<Track> {
+    let mut track = None;
+    while let Some(len) = meta::id3_len(data) {
+        track = meta::from_id3(data).or(track);
+        data = data.get(len..).unwrap_or_default();
+    }
+    track
 }
 
 /// Strips one or more leading ID3v2 tags (e.g. Apple timestamp PRIV frames)
@@ -200,9 +230,39 @@ pub struct TsDemuxer {
     pmt_pid: Option<u16>,
     audio_pid: Option<u16>,
     audio_codec: Option<TsAudioCodec>,
+    /// Timed metadata next to the audio: ID3 tags in PES packets.
+    id3_pid: Option<u16>,
+    id3: Vec<u8>,
+    track: Option<Track>,
 }
 
 impl TsDemuxer {
+    /// Track named by the tags of the segments read so far; the tag repeats in every segment.
+    pub fn take_track(&mut self) -> Option<Track> {
+        self.finish_id3();
+        self.track.take()
+    }
+
+    fn feed_id3(&mut self, payload: &[u8], starts: bool) {
+        const LARGEST: usize = 64 * 1024;
+        if starts {
+            self.finish_id3();
+        }
+        if (starts || !self.id3.is_empty()) && self.id3.len() + payload.len() <= LARGEST {
+            self.id3.extend_from_slice(payload);
+        }
+    }
+
+    fn finish_id3(&mut self) {
+        let pes = std::mem::take(&mut self.id3);
+        if pes.len() < 9 || pes[..3] != [0, 0, 1] {
+            return;
+        }
+        if let Some(track) = pes.get(9 + usize::from(pes[8])..).and_then(leading_track) {
+            self.track = Some(track);
+        }
+    }
+
     pub fn codec(&self) -> Option<TsAudioCodec> {
         self.audio_codec
     }
@@ -262,6 +322,10 @@ impl TsDemuxer {
                 if pusi {
                     self.parse_pmt(payload);
                 }
+                continue;
+            }
+            if Some(pid) == self.id3_pid {
+                self.feed_id3(payload, pusi);
                 continue;
             }
             if Some(pid) != self.audio_pid {
@@ -353,6 +417,8 @@ impl TsDemuxer {
         let end = (3 + sec_len).saturating_sub(4).min(sec.len());
         let prog_info_len = (usize::from(sec[10] & 0x0F) << 8) | usize::from(sec[11]);
         let mut i = 12 + prog_info_len;
+        let mut audio = None;
+        self.id3_pid = None;
         while i + 5 <= end {
             let stream_type = sec[i];
             let elem_pid = (u16::from(sec[i + 1] & 0x1F) << 8) | u16::from(sec[i + 2]);
@@ -363,11 +429,15 @@ impl TsDemuxer {
                 _ => None,
             };
             if let Some(c) = codec {
-                self.audio_pid = Some(elem_pid);
-                self.audio_codec = Some(c);
-                return;
+                audio = audio.or(Some((elem_pid, c)));
+            } else if stream_type == 0x15 {
+                self.id3_pid = self.id3_pid.or(Some(elem_pid));
             }
             i += 5 + es_info_len;
+        }
+        if let Some((pid, codec)) = audio {
+            self.audio_pid = Some(pid);
+            self.audio_codec = Some(codec);
         }
     }
 }
@@ -424,6 +494,8 @@ pub struct HlsSession {
     pub media_url: String,
     pub first_ext: &'static str,
     pub initial_playlist: MediaPlaylist,
+    /// kbit/s from the master playlist, 0 when unknown.
+    pub bitrate: u32,
 }
 
 /// Fetches an HLS URL, resolving a master playlist if necessary.
@@ -431,6 +503,7 @@ pub async fn open_hls(client: &reqwest::Client, url: &str) -> Result<HlsSession,
     let mut current = url.to_string();
     let mut body = fetch_text(client, &current).await?;
     let mut codec_ext: Option<&'static str> = None;
+    let mut bitrate = 0;
     for _ in 0..3 {
         if !is_master_playlist(&body) {
             break;
@@ -440,6 +513,7 @@ pub async fn open_hls(client: &reqwest::Client, url: &str) -> Result<HlsSession,
         if ext.is_some() {
             codec_ext = ext;
         }
+        bitrate = variant_bitrate(&body, &current, &next);
         current = next;
         body = fetch_text(client, &current).await?;
     }
@@ -463,6 +537,7 @@ pub async fn open_hls(client: &reqwest::Client, url: &str) -> Result<HlsSession,
         media_url: current,
         first_ext,
         initial_playlist: playlist,
+        bitrate,
     })
 }
 
@@ -483,27 +558,22 @@ async fn fetch_text(client: &reqwest::Client, url: &str) -> Result<String, Strin
 pub async fn run_hls_loop(
     client: reqwest::Client,
     session: HlsSession,
-    byte_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+    byte_tx: tokio::sync::mpsc::Sender<Chunk>,
     cancel: Arc<AtomicBool>,
-    on_title: Arc<dyn Fn(String) + Send + Sync>,
+    on_event: Arc<dyn Fn(Event) + Send + Sync>,
 ) {
+    if session.bitrate > 0 {
+        on_event(Event::Info(Info { bitrate: session.bitrate, ..Info::default() }));
+    }
     let media_url = session.media_url;
     let mut playlist = session.initial_playlist;
     let mut seen: VecDeque<String> = VecDeque::with_capacity(MAX_SEEN_SEGMENTS);
-    let mut last_title = String::new();
+    let mut last_track = None;
     let mut first_poll = true;
     let mut ts_demuxer = TsDemuxer::default();
     let mut logged_ts_codec = false;
 
     while !cancel.load(Ordering::Relaxed) {
-        if let Some(ref t) = playlist.title
-            && !t.is_empty()
-            && *t != last_title
-        {
-            last_title = t.clone();
-            on_title(t.clone());
-        }
-
         let start_idx = if first_poll && playlist.segments.len() > 2 {
             playlist.segments.len() - 2
         } else {
@@ -511,7 +581,7 @@ pub async fn run_hls_loop(
         };
         first_poll = false;
 
-        for seg_url in playlist.segments.iter().skip(start_idx) {
+        for (index, seg_url) in playlist.segments.iter().enumerate().skip(start_idx) {
             if cancel.load(Ordering::Relaxed) {
                 return;
             }
@@ -547,12 +617,14 @@ pub async fn run_hls_loop(
                 Ok(Ok(b)) => b,
                 _ => continue,
             };
+            let mut named = leading_track(&bytes);
             let payload = strip_id3_prefix(&bytes);
             if payload.is_empty() {
                 continue;
             }
             let audio_bytes = if looks_like_mpeg_ts(payload) {
                 let extracted = ts_demuxer.extract_audio(payload);
+                named = ts_demuxer.take_track().or(named);
                 if extracted.is_empty() {
                     if ts_demuxer.codec().is_none() {
                         eprintln!("radio: HLS MPEG-TS segment has no supported AAC/MP3 audio PID");
@@ -572,7 +644,19 @@ pub async fn run_hls_loop(
             } else {
                 payload.to_vec()
             };
-            if byte_tx.send(audio_bytes).await.is_err() {
+            // Tags of the segment itself are the most exact, the playlist only says what is on now.
+            let track = named
+                .or_else(|| playlist.labels.get(index).cloned().flatten())
+                .or_else(|| playlist.track.clone());
+            if track.is_some() && track != last_track {
+                last_track = track.clone();
+                if let Some(track) = track
+                    && byte_tx.send(Chunk::Track(track)).await.is_err()
+                {
+                    return;
+                }
+            }
+            if byte_tx.send(Chunk::Audio(audio_bytes)).await.is_err() {
                 return;
             }
         }
@@ -637,7 +721,8 @@ l0_b.aac
         let pl = parse_media_playlist(body, "https://cdn.example.com/station/128/playlist.m3u8");
         assert_eq!(pl.target_duration, 6);
         assert!(!pl.encrypted);
-        assert_eq!(pl.title.as_deref(), Some("Artist One & Artist Two — Example Track"));
+        assert_eq!(pl.track.unwrap().line(), "Artist One & Artist Two — Example Track");
+        assert_eq!(pl.labels, [None, None]);
         assert_eq!(
             pl.segments,
             vec![
@@ -740,6 +825,52 @@ l0_b.aac
         assert_eq!(extracted, audio);
     }
 
+    /// The same segment with a timed ID3 track (PID 0x0102) next to the audio.
+    fn make_tagged_ts_segment(audio: &[u8], tag: &[u8]) -> Vec<u8> {
+        let mut seg = make_audio_ts_segment(0x0F, audio);
+        let pmt: Vec<u8> = vec![
+            0x00, 0x02, 0xB0, 0x17, 0x00, 0x01, 0xC1, 0x00, 0x00, 0xE1, 0x01, 0xF0, 0x00,
+            0x15, 0xE1, 0x02, 0xF0, 0x00, // metadata goes first on purpose
+            0x0F, 0xE1, 0x01, 0xF0, 0x00,
+            0x00, 0x00, 0x00, 0x00,
+        ];
+        let mut pes = vec![0, 0, 1, 0xBD, 0, 0, 0x84, 0x80, 5, 0x21, 0, 1, 0, 1];
+        let len = u16::try_from(pes.len() - 6 + tag.len()).unwrap();
+        pes[4..6].copy_from_slice(&len.to_be_bytes());
+        pes.extend_from_slice(tag);
+        let tagged: Vec<u8> = pes.chunks(184).enumerate().flat_map(|(i, chunk)| make_ts_pkt(0x0102, i == 0, chunk)).collect();
+        seg.splice(188..376, make_ts_pkt(0x0100, true, &pmt).into_iter().chain(tagged));
+        seg
+    }
+
+    #[test]
+    fn reads_timed_id3_next_to_the_audio() {
+        let audio = [0xFF, 0xF1, 0x50, 0x80, 0x21, 0xC1, 0xAA, 0xBB];
+        let long = [&b"\x03"[..], &[b'x'; 300]].concat(); // the tag takes several packets
+        let tag = meta::tests::id3(3, &[(b"COMM", &long), (b"TIT2", b"\x03Number One"), (b"TPE1", b"\x03Some Band"), (b"TALB", b"\x03First Album")]);
+        let mut demux = TsDemuxer::default();
+        assert_eq!(demux.extract_audio(&make_tagged_ts_segment(&audio, &tag)), audio);
+        let track = demux.take_track().unwrap();
+        assert_eq!((track.line().as_str(), track.album.as_str()), ("Some Band — Number One", "First Album"));
+        assert_eq!(demux.take_track(), None);
+        // Only a clock inside: nothing to say about the song.
+        let clock = meta::tests::id3(4, &[(b"PRIV", b"com.apple.streaming.transportStreamTimestamp\0\0\0\0\0\0\0\0\0")]);
+        assert_eq!(demux.extract_audio(&make_tagged_ts_segment(&audio, &clock)), audio);
+        assert_eq!(demux.take_track(), None);
+        // Raw segments carry the same tags in front of the audio.
+        assert_eq!(leading_track(&[&clock[..], &tag, &audio].concat()).unwrap().title, "Number One");
+        assert_eq!(leading_track(&audio), None);
+    }
+
+    #[test]
+    fn playlist_names_tracks_and_bitrate() {
+        let pl = parse_media_playlist("#EXTM3U\n#EXTINF:6,Queen - Innuendo\na.aac\n#EXTINF:6,\nb.aac\n", "https://cdn.example.com/p.m3u8");
+        assert_eq!(pl.labels.iter().map(|l| l.as_ref().map(Track::line)).collect::<Vec<_>>(), [Some("Queen — Innuendo".into()), None]);
+        let master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=140000,AVERAGE-BANDWIDTH=128000\nhi/p.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=64000\nlo/p.m3u8\n";
+        let rate = |url: &str| variant_bitrate(master, "https://cdn.example.com/m.m3u8", url);
+        assert_eq!((rate("https://cdn.example.com/hi/p.m3u8"), rate("https://cdn.example.com/lo/p.m3u8"), rate("https://x.example")), (128, 64, 0));
+    }
+
     #[test]
     fn demuxes_mp3_from_mpeg_ts_segment() {
         let audio = vec![0xFF, 0xFB, 0x90, 0x64, 0x11, 0x22, 0x33, 0x44];
@@ -765,7 +896,8 @@ l0_b.aac
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let base = format!("http://{addr}");
-        let ts_seg = make_audio_ts_segment(0x0F, &[0xFF, 0xF1, 0x50, 0x80, 0x21, 0xC1, 0xAA, 0xBB]);
+        let tag = meta::tests::id3(3, &[(b"TIT2", b"\x03Song"), (b"TPE1", b"\x03Band")]);
+        let ts_seg = make_tagged_ts_segment(&[0xFF, 0xF1, 0x50, 0x80, 0x21, 0xC1, 0xAA, 0xBB], &tag);
 
         let server = std::thread::spawn(move || {
             for _ in 0..4 {
@@ -838,17 +970,21 @@ l0_b.aac
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
         let cancel = Arc::new(AtomicBool::new(false));
         let loop_cancel = cancel.clone();
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = events.clone();
         let loop_task = tokio::spawn(run_hls_loop(
             with_ref,
             session,
             tx,
             loop_cancel,
-            Arc::new(|_| {}),
+            Arc::new(move |event| log.lock().unwrap().push(event)),
         ));
-        let extracted = tokio::time::timeout(Duration::from_secs(5), rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
+        let mut next = async || tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap().unwrap();
+        // The title travels right before the sound it belongs to.
+        let Chunk::Track(track) = next().await else { panic!("no track") };
+        assert_eq!(track.line(), "Band — Song");
+        let Chunk::Audio(extracted) = next().await else { panic!("no audio") };
+        assert_eq!(*events.lock().unwrap(), [Event::Info(Info { bitrate: 96, ..Info::default() })]);
         cancel.store(true, Ordering::Relaxed);
         loop_task.abort();
         assert_eq!(extracted, &[0xFF, 0xF1, 0x50, 0x80, 0x21, 0xC1, 0xAA, 0xBB]);

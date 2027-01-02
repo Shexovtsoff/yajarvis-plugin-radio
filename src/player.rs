@@ -1,9 +1,10 @@
 //! HTTP streaming -> symphonia decode (MP3/AAC/Ogg/FLAC/WAV) -> 48 kHz stereo S16_LE
 //! -> `music.pcm` RPC routing (multiroom, stereo pair, Room EQ, Bluetooth A2DP) -> aplay/mini1-pcm.
-use crate::hls;
-use crate::icy::ChannelMediaSource;
+use crate::{aac, hls};
+use crate::icy::{Chunk, ChannelMediaSource};
+use crate::meta::{self, Event, Info, Track};
+use crate::shout;
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
-use futures_util::StreamExt;
 use jarvis_plugin_sdk::{json, process::HostLink};
 use std::{
     io,
@@ -17,10 +18,10 @@ use std::{
 };
 use symphonia::core::{
     audio::SampleBuffer,
-    codecs::{CODEC_TYPE_NULL, DecoderOptions},
-    formats::FormatOptions,
-    io::MediaSourceStream,
-    meta::MetadataOptions,
+    codecs::{self, CODEC_TYPE_NULL, CodecParameters, Decoder, DecoderOptions},
+    formats::{FormatOptions, FormatReader},
+    io::{MediaSource, MediaSourceStream},
+    meta::{MetadataOptions, MetadataRevision, StandardTagKey},
     probe::Hint,
 };
 use tokio::io::AsyncWriteExt;
@@ -220,30 +221,46 @@ fn hint_for(url: &str, content_type: Option<&str>) -> Hint {
     hint
 }
 
-fn decode_thread(
-    source: ChannelMediaSource,
-    hint: Hint,
-    pcm_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
-    cancel: Arc<AtomicBool>,
-) -> Result<(), String> {
-    let mss = MediaSourceStream::new(Box::new(source), Default::default());
-    let probed = symphonia::default::get_probe()
-        .format(
-            &hint,
-            mss,
-            &FormatOptions::default(),
-            &MetadataOptions::default(),
-        )
-        .map_err(|e| format!("не удалось распознать формат потока: {e}"))?;
+fn codec_name(params: &CodecParameters) -> &'static str {
+    match params.codec {
+        codecs::CODEC_TYPE_MP3 => "MP3",
+        codecs::CODEC_TYPE_MP2 | codecs::CODEC_TYPE_MP1 => "MPEG",
+        codecs::CODEC_TYPE_AAC => "AAC",
+        codecs::CODEC_TYPE_VORBIS => "Ogg Vorbis",
+        codecs::CODEC_TYPE_FLAC => "FLAC",
+        _ => "",
+    }
+}
 
-    let mut format = probed.format;
+/// Comments of Ogg, FLAC and M4A, ID3 at the beginning of an MP3.
+fn tagged_track(revision: &MetadataRevision) -> Option<Track> {
+    let mut track = Track::default();
+    for tag in revision.tags() {
+        let value = tag.value.to_string();
+        let value = meta::decode(value.trim().as_bytes());
+        match tag.std_key {
+            Some(StandardTagKey::TrackTitle) => track.title = value,
+            Some(StandardTagKey::Artist) => track.artist = value,
+            Some(StandardTagKey::Album) => track.album = value,
+            Some(StandardTagKey::Date | StandardTagKey::OriginalDate) => track.year = meta::year(&value),
+            _ => {}
+        }
+    }
+    if track.artist.is_empty() {
+        let split = Track::from_line(&track.title);
+        (track.artist, track.title) = (split.artist, split.title);
+    }
+    (!track.is_empty()).then_some(track)
+}
+
+/// The track to play and its decoder.
+fn open_track(format: &dyn FormatReader) -> Result<(u32, Box<dyn Decoder>, &'static str), String> {
     let track = format
         .tracks()
         .iter()
         .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
         .ok_or("в потоке нет аудиодорожки")?;
-    let track_id = track.id;
-    let mut decoder = symphonia::default::get_codecs()
+    let decoder = symphonia::default::get_codecs()
         .make(&track.codec_params, &DecoderOptions::default())
         .map_err(|e| format!("не удалось создать декодер: {e}"))?;
     eprintln!(
@@ -252,19 +269,108 @@ fn decode_thread(
         track.codec_params.sample_rate,
         track.codec_params.channels.map(|c| c.count())
     );
+    Ok((track.id, decoder, codec_name(&track.codec_params)))
+}
+
+/// Приводит звук любого декодера к 48 кГц стерео и режет на кадры по 20 мс.
+pub struct Speaker {
+    pcm_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+    out: Vec<u8>,
+    pos: f64,
+    last: Option<(f32, f32)>,
+}
+
+impl Speaker {
+    pub fn new(pcm_tx: tokio::sync::mpsc::Sender<Vec<u8>>) -> Self {
+        Self { pcm_tx, out: Vec::with_capacity(FRAME_BYTES), pos: 0.0, last: None }
+    }
+
+    /// `false` — слушать больше некому.
+    pub fn play(&mut self, samples: &[f32], ch: usize, rate: f64) -> bool {
+        let frames = samples.len() / ch.max(1);
+        if frames == 0 || rate <= 0.0 {
+            return true;
+        }
+        let at = |i: usize| (samples[i * ch], if ch > 1 { samples[i * ch + 1] } else { samples[i * ch] });
+        let step = rate / OUT_RATE as f64;
+        let mut cursor = self.pos;
+        while (cursor as usize) < frames {
+            let i0 = cursor as usize;
+            let frac = (cursor - i0 as f64) as f32;
+            let now = at(i0);
+            let (from, to) = match self.last {
+                Some(last) if i0 == 0 => (last, now),
+                _ if i0 + 1 < frames => (now, at(i0 + 1)),
+                _ => (now, now),
+            };
+            for (a, b) in [(from.0, to.0), (from.1, to.1)] {
+                let value = ((a + (b - a) * frac).clamp(-1.0, 1.0) * 32767.0).round() as i16;
+                self.out.extend_from_slice(&value.to_le_bytes());
+            }
+            if self.out.len() == FRAME_BYTES {
+                let frame = std::mem::replace(&mut self.out, Vec::with_capacity(FRAME_BYTES));
+                if self.pcm_tx.blocking_send(frame).is_err() {
+                    return false;
+                }
+            }
+            cursor += step;
+        }
+        self.pos = cursor - frames as f64;
+        self.last = Some(at(frames - 1));
+        true
+    }
+}
+
+fn decode_thread(
+    source: ChannelMediaSource,
+    hint: Hint,
+    pcm_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+    cancel: Arc<AtomicBool>,
+    on_event: Arc<dyn Fn(Event) + Send + Sync>,
+    maybe_aac: bool,
+) -> Result<(), String> {
+    let mut speaker = Speaker::new(pcm_tx);
+    let source: Box<dyn MediaSource> = if maybe_aac {
+        let (peeked, adts) = aac::peek(source);
+        if adts {
+            aac::play(peeked, &cancel, &mut speaker, |codec| on_event(Event::Codec(codec.into())));
+            return Ok(());
+        }
+        Box::new(peeked)
+    } else {
+        Box::new(source)
+    };
+    let mss = MediaSourceStream::new(source, Default::default());
+    let mut probed = symphonia::default::get_probe()
+        .format(
+            &hint,
+            mss,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
+        .map_err(|e| format!("не удалось распознать формат потока: {e}"))?;
+
+    if let Some(track) = probed.metadata.get().and_then(|m| m.current().and_then(tagged_track)) {
+        on_event(Event::Track(track));
+    }
+    let mut format = probed.format;
+    let (mut track_id, mut decoder, codec) = open_track(format.as_ref())?;
+    on_event(Event::Codec(codec.into()));
 
     let mut sample_buf: Option<SampleBuffer<f32>> = None;
-    let mut out_bytes = Vec::with_capacity(FRAME_BYTES);
-    let mut src_pos: f64 = 0.0;
-    let mut last_l: f32 = 0.0;
-    let mut last_r: f32 = 0.0;
-    let mut have_prev = false;
 
     while !cancel.load(Ordering::Relaxed) {
+        if let Some(revision) = format.metadata().skip_to_latest()
+            && let Some(track) = tagged_track(revision)
+        {
+            on_event(Event::Track(track));
+        }
         let packet = match format.next_packet() {
             Ok(p) => p,
             Err(symphonia::core::errors::Error::ResetRequired) => {
-                decoder.reset();
+                // Ogg radio starts a new logical stream for every song.
+                (track_id, decoder, _) = open_track(format.as_ref())?;
+                sample_buf = None;
                 continue;
             }
             Err(symphonia::core::errors::Error::IoError(err))
@@ -297,44 +403,46 @@ fn decode_thread(
         buf.copy_interleaved_ref(decoded);
         let samples = buf.samples();
 
-        let step = src_rate / OUT_RATE as f64;
-        let mut cursor = src_pos;
-        while (cursor as usize) < frames {
-            let i0 = cursor as usize;
-            let frac = (cursor - i0 as f64) as f32;
-            let l0 = samples[i0 * ch];
-            let r0 = if ch > 1 { samples[i0 * ch + 1] } else { l0 };
-            let (l, r) = if i0 == 0 && have_prev {
-                (last_l + (l0 - last_l) * frac, last_r + (r0 - last_r) * frac)
-            } else if i0 + 1 < frames {
-                let l1 = samples[(i0 + 1) * ch];
-                let r1 = if ch > 1 { samples[(i0 + 1) * ch + 1] } else { l1 };
-                (l0 + (l1 - l0) * frac, r0 + (r1 - r0) * frac)
-            } else {
-                (l0, r0)
-            };
-            let sl = (l.clamp(-1.0, 1.0) * 32767.0).round() as i16;
-            let sr = (r.clamp(-1.0, 1.0) * 32767.0).round() as i16;
-            out_bytes.extend_from_slice(&sl.to_le_bytes());
-            out_bytes.extend_from_slice(&sr.to_le_bytes());
-            if out_bytes.len() == FRAME_BYTES {
-                let frame = std::mem::replace(&mut out_bytes, Vec::with_capacity(FRAME_BYTES));
-                if pcm_tx.blocking_send(frame).is_err() {
-                    return Ok(());
-                }
-            }
-            cursor += step;
+        if !speaker.play(samples, ch, src_rate) {
+            return Ok(());
         }
-        src_pos = cursor - frames as f64;
-        last_l = samples[(frames - 1) * ch];
-        last_r = if ch > 1 {
-            samples[(frames - 1) * ch + 1]
-        } else {
-            last_l
-        };
-        have_prev = true;
     }
     Ok(())
+}
+
+/// Ответ сервера с потоком: обычный HTTP или старый Shoutcast.
+enum Opened {
+    Http(reqwest::Response),
+    Icy(shout::Reply),
+}
+
+impl Opened {
+    fn header(&self, name: &str) -> Option<&[u8]> {
+        match self {
+            Self::Http(response) => response.headers().get(name).map(|v| v.as_bytes()),
+            Self::Icy(reply) => reply.header(name),
+        }
+    }
+
+    async fn chunk(&mut self) -> Result<Option<Vec<u8>>, String> {
+        match self {
+            Self::Http(response) => response.chunk().await.map(|part| part.map(|p| p.to_vec())).map_err(|e| e.to_string()),
+            Self::Icy(reply) => reply.chunk().await.map_err(|e| e.to_string()),
+        }
+    }
+}
+
+async fn open_stream(client: &reqwest::Client, url: &str, referer: &str) -> Result<Opened, String> {
+    match client.get(url).header("Icy-MetaData", "1").send().await {
+        Ok(response) if response.status().is_success() => Ok(Opened::Http(response)),
+        Ok(response) => Err(format!("сервер вернул HTTP {}", response.status().as_u16())),
+        // Сервер ответил, но не по HTTP: так делает старый Shoutcast.
+        Err(e) if !e.is_connect() && !e.is_timeout() && !e.is_redirect() => {
+            let at = e.url().map_or(url, |u| u.as_str()).to_string();
+            shout::open(&at, referer, USER_AGENT).await.map(Opened::Icy).map_err(|_| format!("не удалось подключиться к потоку: {e}"))
+        }
+        Err(e) => Err(format!("не удалось подключиться к потоку: {e}")),
+    }
 }
 
 pub async fn play_stream(
@@ -344,7 +452,7 @@ pub async fn play_stream(
     helper: Option<PathBuf>,
     cancel: Arc<AtomicBool>,
     volume: impl Fn() -> f32 + Send + 'static,
-    on_title: impl Fn(String) + Send + Sync + 'static,
+    on_event: impl Fn(Event) + Send + Sync + 'static,
     on_progress: impl Fn(f64) + Send + 'static,
     on_ready: impl Fn() + Send + 'static,
 ) -> Result<(), String> {
@@ -363,21 +471,24 @@ pub async fn play_stream(
         .build()
         .map_err(|e| format!("ошибка HTTP-клиента: {e}"))?;
 
-    let on_title: Arc<dyn Fn(String) + Send + Sync> = Arc::new(on_title);
+    let on_event: Arc<dyn Fn(Event) + Send + Sync> = Arc::new(on_event);
 
+    // Своя отметка: `cancel` ставит только плеер, по ней он отличает остановку от обрыва.
+    let halt = Arc::new(AtomicBool::new(false));
+    let lost = Arc::new(std::sync::Mutex::new(""));
     struct Cleanup {
-        cancel: Arc<AtomicBool>,
+        halt: Arc<AtomicBool>,
         net_task: tokio::task::JoinHandle<()>,
     }
     impl Drop for Cleanup {
         fn drop(&mut self) {
-            self.cancel.store(true, Ordering::Relaxed);
+            self.halt.store(true, Ordering::Relaxed);
             self.net_task.abort();
         }
     }
 
-    let (byte_tx, byte_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(32);
-    let (hint, metaint, net_task) = if hls::is_hls_url(&url) {
+    let (byte_tx, byte_rx) = tokio::sync::mpsc::channel::<Chunk>(32);
+    let (hint, metaint, maybe_aac, net_task) = if hls::is_hls_url(&url) {
         let session = hls::open_hls(&client, &url).await?;
         let mut hint = Hint::new();
         hint.with_extension(session.first_ext);
@@ -388,31 +499,20 @@ pub async fn play_stream(
             session.initial_playlist.target_duration,
             session.initial_playlist.segments.len()
         );
-        let net_cancel = cancel.clone();
-        let net_title = on_title.clone();
+        let net_cancel = halt.clone();
+        let net_event = on_event.clone();
         let task = tokio::spawn(hls::run_hls_loop(
             client,
             session,
             byte_tx,
             net_cancel,
-            net_title,
+            net_event,
         ));
-        (hint, None, task)
+        (hint, None, true, task)
     } else {
-        let response = client
-            .get(&url)
-            .header("Icy-MetaData", "1")
-            .send()
-            .await
-            .map_err(|e| format!("не удалось подключиться к потоку: {e}"))?;
-        if !response.status().is_success() {
-            return Err(format!("сервер вернул HTTP {}", response.status().as_u16()));
-        }
-        let content_type = response
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string);
+        let mut response = open_stream(&client, &url, ref_trimmed).await?;
+        let text = |name: &str| response.header(name).and_then(|v| std::str::from_utf8(v).ok()).map(str::to_string);
+        let content_type = text("content-type");
         if hls::is_hls_content_type(content_type.as_deref()) {
             drop(response);
             let session = hls::open_hls(&client, &url).await?;
@@ -426,17 +526,18 @@ pub async fn play_stream(
                 client,
                 session,
                 byte_tx,
-                cancel.clone(),
-                on_title.clone(),
+                halt.clone(),
+                on_event.clone(),
             ));
-            (hint, None, task)
+            (hint, None, true, task)
         } else {
-            let metaint = response
-                .headers()
-                .get("icy-metaint")
-                .and_then(|v| v.to_str().ok())
+            let metaint = text("icy-metaint")
                 .and_then(|s| s.trim().parse::<usize>().ok())
                 .filter(|&m| m > 0);
+            let info = Info::from_headers(|key| response.header(key));
+            if info != Info::default() {
+                on_event(Event::Info(info));
+            }
             let hint = hint_for(&url, content_type.as_deref());
 
             eprintln!(
@@ -445,41 +546,46 @@ pub async fn play_stream(
                 metaint
             );
 
-            let net_cancel = cancel.clone();
+            let net_cancel = halt.clone();
+            let net_lost = lost.clone();
             let task = tokio::spawn(async move {
-                let mut stream = response.bytes_stream();
                 while !net_cancel.load(Ordering::Relaxed) {
-                    match tokio::time::timeout(Duration::from_secs(20), stream.next()).await {
-                        Ok(Some(Ok(chunk))) => {
-                            if !chunk.is_empty() && byte_tx.send(chunk.to_vec()).await.is_err() {
+                    match tokio::time::timeout(Duration::from_secs(20), response.chunk()).await {
+                        Ok(Ok(Some(chunk))) => {
+                            if !chunk.is_empty() && byte_tx.send(Chunk::Audio(chunk)).await.is_err() {
                                 break;
                             }
                         }
-                        Ok(Some(Err(e))) => {
+                        Ok(Err(e)) => {
                             eprintln!("radio: stream read error: {e}");
+                            *net_lost.lock().unwrap() = "связь со станцией прервалась";
                             break;
                         }
-                        Ok(None) => break,
+                        Ok(Ok(None)) => break,
                         Err(_) => {
                             eprintln!("radio: stream read timeout");
+                            *net_lost.lock().unwrap() = "станция перестала присылать звук";
                             break;
                         }
                     }
                 }
             });
-            (hint, metaint, task)
+            // Формат, который сервер назвал сам, повторно не угадываем.
+            let known = ["mpeg", "mp3", "ogg", "opus", "flac", "wav"];
+            let maybe_aac = content_type.as_deref().is_none_or(|ct| !known.iter().any(|k| ct.to_ascii_lowercase().contains(k)));
+            (hint, metaint, maybe_aac, task)
         }
     };
     let _cleanup = Cleanup {
-        cancel: cancel.clone(),
+        halt: halt.clone(),
         net_task,
     };
 
     let (pcm_tx, mut pcm_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(24);
-    let dec_cancel = cancel.clone();
-    let icy_title = on_title.clone();
-    let media_src = ChannelMediaSource::new(byte_rx, metaint, Box::new(move |t| icy_title(t)));
-    let dec_task = tokio::task::spawn_blocking(move || decode_thread(media_src, hint, pcm_tx, dec_cancel));
+    let dec_cancel = halt.clone();
+    let icy_event = on_event.clone();
+    let media_src = ChannelMediaSource::new(byte_rx, metaint, Box::new(move |t| icy_event(Event::Track(t))));
+    let dec_task = tokio::task::spawn_blocking(move || decode_thread(media_src, hint, pcm_tx, dec_cancel, on_event, maybe_aac));
 
     let mut output = RoomOutput::new(host);
     let mut player: Option<Aplay> = None;
@@ -568,7 +674,12 @@ pub async fn play_stream(
     drop(_cleanup);
     drop(stdin);
     drop(player);
-    match dec_task.await {
+    let result = dec_task.await;
+    let lost = *lost.lock().unwrap();
+    if !lost.is_empty() {
+        return Err(lost.into());
+    }
+    match result {
         Ok(Ok(())) => Ok(()),
         Ok(Err(e)) => Err(e),
         Err(_) => Ok(()),

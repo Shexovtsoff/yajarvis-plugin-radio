@@ -2,7 +2,7 @@
   "id": "radio",
   "name": "Радио",
   "version": "0.1.4",
-  "description": "Интернет-радио с поддержкой MP3, AAC, Ogg, FLAC, WAV, HLS (.m3u8), названий треков в потоке (ICY) и быстрых голосовых команд",
+  "description": "Интернет-радио с поддержкой MP3, AAC, AAC+, Ogg, FLAC, WAV, HLS (.m3u8), сведений о треке из потока, каталогов станций на GitHub и быстрых голосовых команд",
   "author": "Shexovtsoff",
   "homepage": "https://github.com/Shexovtsoff/yajarvis-plugin-radio",
   "kind": "rust",
@@ -34,7 +34,7 @@
       "reorder": true,
       "max_items": 100,
       "add_label": "Добавить станцию",
-      "hint": "Нажмите «Добавить станцию» (+), чтобы добавить новую станцию. Поддерживаются прямые потоки MP3, AAC, Ogg, FLAC, WAV и HLS (.m3u8 AAC).",
+      "hint": "Нажмите «Добавить станцию» (+), чтобы добавить новую станцию. Поддерживаются прямые потоки MP3, AAC, AAC+, Ogg, FLAC, WAV и HLS (.m3u8 AAC).",
       "columns": [
         { "key": "name", "label": "Название" },
         { "key": "url", "label": "Поток" }
@@ -52,7 +52,7 @@
           "label": "URL потока",
           "type": "text",
           "required": true,
-          "hint": "Прямая ссылка http:// или https:// (MP3, AAC, Ogg, FLAC, WAV или HLS .m3u8)."
+          "hint": "Прямая ссылка http:// или https:// (MP3, AAC, AAC+, Ogg, FLAC, WAV или HLS .m3u8)."
         },
         {
           "key": "icon",
@@ -82,6 +82,34 @@
       "default": []
     },
     {
+      "key": "catalogs",
+      "label": "Каталоги станций",
+      "type": "table",
+      "max_items": 20,
+      "add_label": "Добавить каталог",
+      "hint": "Репозиторий GitHub: «владелец/название» или ссылка на репозиторий, папку, файл .m3u. Списки появятся в библиотеке плеера.\nКак завести свой: https://github.com/Shexovtsoff/yajarvis-plugin-radio/blob/main/docs/CATALOG.md",
+      "columns": [
+        { "key": "url", "label": "Репозиторий GitHub" }
+      ],
+      "fields": [
+        {
+          "key": "url",
+          "label": "Репозиторий GitHub",
+          "type": "text",
+          "required": true,
+          "hint": "Например, stxlvn/yajarvis-radio-stations или AlonDrilich/radio-playlists/countries/ru.m3u"
+        }
+      ],
+      "default": []
+    },
+    {
+      "key": "community",
+      "label": "Каталоги сообщества",
+      "type": "bool",
+      "default": true,
+      "hint": "Показывать в библиотеке плеера каталоги других пользователей: репозитории GitHub с темой yajarvis-radio."
+    },
+    {
       "key": "default_station",
       "label": "Станция по умолчанию",
       "type": "text",
@@ -104,6 +132,10 @@
     {
       "id": "check-stations",
       "label": "Проверить список станций"
+    },
+    {
+      "id": "refresh-catalogs",
+      "label": "Обновить каталоги"
     }
   ]
 }

@@ -11,10 +11,12 @@ path = "src/main.rs"
 base64 = "0.22"
 futures-util = "0.3"
 jarvis-plugin-sdk = { git = "https://github.com/newfpv/YaJarvis", tag = "v0.11.2", package = "jarvis-plugin-sdk", features = ["process"] }
+# AAC и AAC+ (HE-AAC): чистый Rust, Apache-2.0. Без SIMD в коде меньше unsafe, а запаса скорости хватает.
+rusty_aac = { version = "=2.3.1", default-features = false }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
 serde_json = "1"
 symphonia = { version = "0.5", default-features = false, features = ["mp3", "aac", "isomp4", "ogg", "vorbis", "flac", "wav"] }
-tokio = { version = "1", features = ["rt", "macros", "sync", "time", "process", "io-util"] }
+tokio = { version = "1", features = ["rt", "macros", "sync", "time", "process", "io-util", "net"] }
 url = "2"
 
 [target.'cfg(unix)'.dependencies]
