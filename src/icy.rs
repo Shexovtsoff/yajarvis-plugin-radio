@@ -1,25 +1,35 @@
 //! Streaming Icecast/Shoutcast demuxer: strips interleaved ICY metadata frames
-//! from audio bytes and forwards `StreamTitle` updates over a callback.
+//! from audio bytes and forwards what they say about the track over a callback.
+//! Tags found outside the audio (HLS) travel in the same queue, so a title shows up
+//! together with its song and not when the segment was downloaded.
+use crate::meta::{self, Track};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::Mutex;
 use symphonia::core::io::MediaSource;
 use tokio::sync::mpsc::Receiver;
 
+pub enum Chunk {
+    Audio(Vec<u8>),
+    Track(Track),
+}
+
 pub struct ChannelMediaSource {
-    rx: Mutex<Receiver<Vec<u8>>>,
+    rx: Mutex<Receiver<Chunk>>,
     buf: Vec<u8>,
     pos: usize,
     metaint: Option<usize>,
     audio_left: usize,
-    on_title: Box<dyn Fn(String) + Send + Sync>,
+    on_track: Box<dyn Fn(Track) + Send + Sync>,
+    /// The ICY channel has already named a track: only then an empty title means «no title now».
+    named: bool,
     eof: bool,
 }
 
 impl ChannelMediaSource {
     pub fn new(
-        rx: Receiver<Vec<u8>>,
+        rx: Receiver<Chunk>,
         metaint: Option<usize>,
-        on_title: Box<dyn Fn(String) + Send + Sync>,
+        on_track: Box<dyn Fn(Track) + Send + Sync>,
     ) -> Self {
         let initial = metaint.unwrap_or(0);
         Self {
@@ -28,7 +38,8 @@ impl ChannelMediaSource {
             pos: 0,
             metaint: metaint.filter(|&m| m > 0),
             audio_left: initial,
-            on_title,
+            on_track,
+            named: false,
             eof: false,
         }
     }
@@ -40,15 +51,19 @@ impl ChannelMediaSource {
         if self.eof {
             return false;
         }
-        match self.rx.lock().unwrap().blocking_recv() {
-            Some(chunk) if !chunk.is_empty() => {
-                self.buf = chunk;
-                self.pos = 0;
-                true
-            }
-            _ => {
-                self.eof = true;
-                false
+        loop {
+            let next = self.rx.lock().unwrap().blocking_recv();
+            match next {
+                Some(Chunk::Audio(chunk)) if !chunk.is_empty() => {
+                    self.buf = chunk;
+                    self.pos = 0;
+                    return true;
+                }
+                Some(Chunk::Track(track)) => (self.on_track)(track),
+                _ => {
+                    self.eof = true;
+                    return false;
+                }
             }
         }
     }
@@ -81,8 +96,11 @@ impl ChannelMediaSource {
         }
         let mut meta = vec![0u8; meta_len];
         self.read_exact_raw(&mut meta)?;
-        if let Some(title) = parse_stream_title(&meta) {
-            (self.on_title)(title);
+        if let Some(track) = meta::from_icy(&meta)
+            && (self.named || !track.is_empty())
+        {
+            self.named = true;
+            (self.on_track)(track);
         }
         Ok(())
     }
@@ -138,113 +156,10 @@ impl MediaSource for ChannelMediaSource {
     }
 }
 
-fn decode_xml_entities(s: &str) -> String {
-    s.replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-}
-
-fn xml_tag(xml: &str, tag: &str) -> Option<String> {
-    let open = format!("<{tag}>");
-    let close = format!("</{tag}>");
-    let lower = xml.to_ascii_lowercase();
-    let start = lower.find(&open.to_ascii_lowercase())? + open.len();
-    let rest_lower = &lower[start..];
-    let end = rest_lower.find(&close.to_ascii_lowercase())?;
-    let val = decode_xml_entities(xml[start..start + end].trim());
-    let cleaned = val.trim();
-    (!cleaned.is_empty()).then(|| cleaned.to_string())
-}
-
-fn parse_xml_elem_title(text: &str) -> Option<String> {
-    let low = text.to_ascii_lowercase();
-    // Prefer an element marked STATUS="playing" if present, otherwise scan from start.
-    let slice = if let Some(pos) = low.find("status=\"playing\"") {
-        &text[pos..]
-    } else {
-        text
-    };
-    let name = xml_tag(slice, "NAME")
-        .or_else(|| xml_tag(text, "NAME"))
-        .or_else(|| xml_tag(slice, "TITLE"))
-        .or_else(|| xml_tag(text, "TITLE"));
-    let artist = xml_tag(slice, "ARTIST").or_else(|| xml_tag(text, "ARTIST"));
-    match (artist, name) {
-        (Some(a), Some(n)) => {
-            if n.to_lowercase().contains(&a.to_lowercase()) {
-                Some(n)
-            } else {
-                Some(format!("{a} — {n}"))
-            }
-        }
-        (None, Some(n)) => Some(n),
-        (Some(a), None) => Some(a),
-        (None, None) => None,
-    }
-}
-
-pub fn clean_stream_title(raw_title: &str) -> Option<String> {
-    let trimmed = raw_title.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let low = trimmed.to_ascii_lowercase();
-    if low.starts_with("<?xml") || low.contains("<elem_list") || low.contains("<elem ") {
-        return parse_xml_elem_title(trimmed);
-    }
-    Some(trimmed.to_string())
-}
-
-pub fn parse_stream_title(raw: &[u8]) -> Option<String> {
-    let trimmed = raw.iter().copied().take_while(|&b| b != 0).collect::<Vec<_>>();
-    let text = String::from_utf8_lossy(&trimmed);
-    let marker = "StreamTitle='";
-    let start = text.find(marker)? + marker.len();
-    let rest = &text[start..];
-    let end = rest.find("';").or_else(|| rest.rfind('\''))?;
-    clean_stream_title(&rest[..end])
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
-
-    #[test]
-    fn parses_icy_stream_title() {
-        assert_eq!(
-            parse_stream_title(b"StreamTitle='Boards of Canada - Roygbiv';StreamUrl='';\0\0"),
-            Some("Boards of Canada - Roygbiv".to_string())
-        );
-        assert_eq!(parse_stream_title(b"StreamTitle='';\0"), None);
-    }
-
-    #[test]
-    fn parses_digispot_xml_stream_title() {
-        let sample = concat!(
-            "StreamTitle='<?xml version=\"1.0\" encoding=\"utf-8\" ?>",
-            "<ELEM_LIST><ELEM PLAYER_ID=\"OBJID_PLAY_X1\" PLAYER_NAME=\"Плеер\" ",
-            "SCH_ID=\"9\" SCH_NAME=\"Пример Радио\" STATUS=\"preloaded\">",
-            "<BLK_TYPE>Б</BLK_TYPE><TYPE>М</TYPE>",
-            "<NAME>Пример Артист - Название трека</NAME><ARTIST>ПРИМЕР АРТИСТ</ARTIST>",
-            "<AUTHOR>Артист П.</AUTHOR><ALBUM>Альбом</ALBUM><DBID>4481</DBID>';\0"
-        );
-        assert_eq!(
-            parse_stream_title(sample.as_bytes()),
-            Some("Пример Артист - Название трека".to_string())
-        );
-        let separate = "StreamTitle='<?xml version=\"1.0\"?><ELEM_LIST><ELEM><NAME>Blue &amp; Green</NAME><ARTIST>Miles Davis</ARTIST></ELEM></ELEM_LIST>';";
-        assert_eq!(
-            parse_stream_title(separate.as_bytes()),
-            Some("Miles Davis — Blue & Green".to_string())
-        );
-        assert_eq!(
-            parse_stream_title(b"StreamTitle='<?xml version=\"1.0\"?><ELEM_LIST><ELEM STATUS=\"preloaded';"),
-            None
-        );
-    }
 
     #[test]
     fn strips_interleaved_icy_metadata_from_audio() {
@@ -252,23 +167,31 @@ mod tests {
         let titles = Arc::new(Mutex::new(Vec::new()));
         let t_log = titles.clone();
         let meta = b"StreamTitle='Artist - Track';\0\0\0";
+        let empty = b"StreamTitle='';\0";
         assert_eq!(meta.len(), 32);
         let mut wire = Vec::new();
+        // Before the first title an empty one says nothing.
+        wire.extend_from_slice(b"0123");
+        wire.push(1);
+        wire.extend_from_slice(empty);
         wire.extend_from_slice(b"ABCD");
         wire.push(2); // 2 * 16 = 32 bytes
         wire.extend_from_slice(meta);
         wire.extend_from_slice(b"EFGH");
-        tx.blocking_send(wire).unwrap();
+        wire.push(1);
+        wire.extend_from_slice(empty);
+        tx.blocking_send(Chunk::Track(Track { title: "From playlist".into(), ..Track::default() })).unwrap();
+        tx.blocking_send(Chunk::Audio(wire)).unwrap();
         drop(tx);
 
         let mut src = ChannelMediaSource::new(
             rx,
             Some(4),
-            Box::new(move |t| t_log.lock().unwrap().push(t)),
+            Box::new(move |t| t_log.lock().unwrap().push(t.line())),
         );
         let mut out = Vec::new();
         src.read_to_end(&mut out).unwrap();
-        assert_eq!(out, b"ABCDEFGH");
-        assert_eq!(*titles.lock().unwrap(), vec!["Artist - Track".to_string()]);
+        assert_eq!(out, b"0123ABCDEFGH");
+        assert_eq!(*titles.lock().unwrap(), ["From playlist", "Artist — Track", ""]);
     }
 }
